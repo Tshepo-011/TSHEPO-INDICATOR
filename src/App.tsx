@@ -1,0 +1,472 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import {
+  auth,
+  signInWithGoogle,
+  signOutUser,
+  testFirestoreConnection,
+} from './lib/firebase.ts';
+import {
+  DEFAULT_PREFERENCES,
+  deleteSavedSignal,
+  fetchUserSignals,
+  loadTerminalPreferences,
+  saveSignalToHistory,
+  saveTerminalPreferences,
+  updateSignalStatus,
+  type SavedSignal,
+  type TerminalPreferences,
+} from './lib/firestoreService.ts';
+import type {
+  QuoteData,
+  SignalStatus,
+  Timeframe,
+  TradeAnalysisResult,
+} from './shared/markets.ts';
+import { applyThemeAndShape } from './shared/themes.ts';
+import { TopHeader } from './components/TopHeader.tsx';
+import { BottomNav, type NavTab } from './components/BottomNav.tsx';
+import { QuotesView } from './components/QuotesView.tsx';
+import { ChartView } from './components/ChartView.tsx';
+import { TradeView } from './components/TradeView.tsx';
+import { HistoryView } from './components/HistoryView.tsx';
+import { SettingsView } from './components/SettingsView.tsx';
+
+const PREFS_CACHE_KEY = 'tshepo_indicator_prefs_v3';
+
+function readCachedPrefs(): TerminalPreferences {
+  try {
+    const raw = window.localStorage.getItem(PREFS_CACHE_KEY);
+    if (!raw) return DEFAULT_PREFERENCES;
+    const parsed = JSON.parse(raw);
+    const merged = { ...DEFAULT_PREFERENCES, ...parsed };
+    if (!Array.isArray(merged.selectedStrategies) || merged.selectedStrategies.length === 0) {
+      merged.selectedStrategies = ['AI Strategy'];
+    }
+    return merged;
+  } catch {
+    return DEFAULT_PREFERENCES;
+  }
+}
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<NavTab>('QUOTES');
+  const [prefs, setPrefs] = useState<TerminalPreferences>(readCachedPrefs);
+  const [selectedSymbol, setSelectedSymbol] = useState<string>(() => readCachedPrefs().defaultPair);
+  const [selectedTimeframe, setSelectedTimeframe] = useState<Timeframe>(
+    () => readCachedPrefs().defaultTimeframe
+  );
+
+  const [quotes, setQuotes] = useState<QuoteData[]>([]);
+  const [quotesLoading, setQuotesLoading] = useState<boolean>(true);
+  const [connectionStatus, setConnectionStatus] = useState<
+    'CONNECTED' | 'DISCONNECTED' | 'CONNECTING'
+  >('CONNECTING');
+  const [lastUpdated, setLastUpdated] = useState<string | null>(null);
+  const [provider, setProvider] = useState<string>('Yahoo Finance / Coinbase Exchange');
+
+  const [analysis, setAnalysis] = useState<TradeAnalysisResult | null>(null);
+  const [analyzing, setAnalyzing] = useState<boolean>(false);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [autoTriggerTrade, setAutoTriggerTrade] = useState<boolean>(false);
+
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [signals, setSignals] = useState<SavedSignal[]>([]);
+  const [signalsLoading, setSignalsLoading] = useState<boolean>(false);
+
+  const [toast, setToast] = useState<{ text: string; tone: 'green' | 'red' } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((text: string, tone: 'green' | 'red' = 'green') => {
+    setToast({ text, tone });
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3500);
+  }, []);
+
+  // Apply active theme & global button shape across the entire app
+  useEffect(() => {
+    applyThemeAndShape(prefs.theme, prefs.buttonShape);
+    try {
+      window.localStorage.setItem(PREFS_CACHE_KEY, JSON.stringify(prefs));
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, [prefs]);
+
+  useEffect(() => {
+    testFirestoreConnection();
+    const unsub = onAuthStateChanged(auth, async (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+      if (nextUser) {
+        try {
+          const remotePrefs = await loadTerminalPreferences(nextUser.uid);
+          if (remotePrefs) {
+            setPrefs(remotePrefs);
+            setSelectedSymbol(remotePrefs.defaultPair);
+            setSelectedTimeframe(remotePrefs.defaultTimeframe);
+          }
+        } catch (err) {
+          console.error('Failed loading remote preferences:', err);
+        }
+        setSignalsLoading(true);
+        try {
+          const list = await fetchUserSignals(nextUser.uid);
+          setSignals(list);
+        } catch (err) {
+          console.error('Failed loading signal history:', err);
+        } finally {
+          setSignalsLoading(false);
+        }
+      } else {
+        setSignals([]);
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  const fetchQuotes = useCallback(async () => {
+    setQuotesLoading(true);
+    try {
+      const res = await fetch('/api/quotes');
+      const data = await res.json();
+      if (!res.ok || !Array.isArray(data.quotes)) {
+        setConnectionStatus('DISCONNECTED');
+        return;
+      }
+      setQuotes(data.quotes);
+      setProvider(data.provider || 'Real Market Feed');
+      setLastUpdated(data.updatedAt || new Date().toISOString());
+      const anyLive = data.quotes.some(
+        (q: QuoteData) => q.status === 'LIVE' || q.status === 'DELAYED'
+      );
+      setConnectionStatus(anyLive ? 'CONNECTED' : 'DISCONNECTED');
+    } catch {
+      setConnectionStatus('DISCONNECTED');
+    } finally {
+      setQuotesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchQuotes();
+    const intervalMs = Math.max(10, prefs.refreshIntervalSec) * 1000;
+    const id = window.setInterval(fetchQuotes, intervalMs);
+    return () => window.clearInterval(id);
+  }, [fetchQuotes, prefs.refreshIntervalSec]);
+
+  const activeQuote = useMemo(
+    () => quotes.find((q) => q.symbol === selectedSymbol),
+    [quotes, selectedSymbol]
+  );
+
+  // Update prefs immediately and auto-persist when signed in (debounced)
+  const saveTimerRef = useRef<number | null>(null);
+  const handleUpdatePrefs = useCallback(
+    (partial: Partial<TerminalPreferences>) => {
+      setPrefs((prev) => {
+        const next = { ...prev, ...partial };
+        if (user) {
+          if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = window.setTimeout(() => {
+            saveTerminalPreferences(user.uid, next).catch((err) =>
+              console.error('Auto-save prefs error:', err)
+            );
+          }, 1200);
+        }
+        return next;
+      });
+    },
+    [user]
+  );
+
+  const handleSavePrefsToCloud = useCallback(async () => {
+    if (!user) return;
+    await saveTerminalPreferences(user.uid, prefs);
+    showToast('Settings saved to Firebase');
+  }, [user, prefs, showToast]);
+
+  const handleRunAnalysis = useCallback(
+    async (symbol: string, timeframe: Timeframe) => {
+      setAnalyzing(true);
+      setAnalysisError(null);
+      try {
+        const res = await fetch('/api/analysis', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            symbol,
+            timeframe,
+            tradingStyle: prefs.tradingStyle,
+            riskRewardTarget: prefs.riskRewardTarget,
+            selectedStrategies: prefs.selectedStrategies,
+            chartContext: `TradingView Advanced Chart (${symbol}, ${timeframe})`,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          setAnalysisError(data.error || 'Analysis failed');
+          showToast(data.error || 'Analysis failed', 'red');
+          return;
+        }
+        const result = data as TradeAnalysisResult;
+        setAnalysis(result);
+        if (user) {
+          saveSignalToHistory(user.uid, result)
+            .then((saved) => setSignals((prev) => [saved, ...prev]))
+            .catch((err) => console.error('Auto-log scan history error:', err));
+        }
+        if (prefs.notifySignals) {
+          showToast(
+            `${symbol} (${timeframe}): ${result.decision} analysis ready`,
+            result.decision === 'SELL' ? 'red' : 'green'
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to reach AI analysis server';
+        setAnalysisError(msg);
+        showToast(msg, 'red');
+      } finally {
+        setAnalyzing(false);
+      }
+    },
+    [prefs.notifySignals, prefs.riskRewardTarget, prefs.selectedStrategies, prefs.tradingStyle, showToast, user]
+  );
+
+  const handleSignIn = useCallback(async () => {
+    try {
+      await signInWithGoogle();
+      showToast('Signed in with Google');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Sign-in cancelled', 'red');
+    }
+  }, [showToast]);
+
+  const handleSignOut = useCallback(async () => {
+    await signOutUser();
+    setSignals([]);
+    showToast('Signed out');
+  }, [showToast]);
+
+  const handleSaveSignal = useCallback(
+    async (result: TradeAnalysisResult) => {
+      if (!user) {
+        await handleSignIn();
+        return;
+      }
+      const saved = await saveSignalToHistory(user.uid, result);
+      setSignals((prev) => [saved, ...prev]);
+      showToast(`${saved.pair} ${saved.direction} saved to History`);
+    },
+    [user, handleSignIn, showToast]
+  );
+
+  const handleRefreshHistory = useCallback(async () => {
+    if (!user) return;
+    setSignalsLoading(true);
+    try {
+      const list = await fetchUserSignals(user.uid);
+      setSignals(list);
+    } finally {
+      setSignalsLoading(false);
+    }
+  }, [user]);
+
+  const handleUpdateSignalStatus = useCallback(
+    async (signalId: string, status: SignalStatus, closePrice?: number, profitLoss?: number) => {
+      if (!user) return;
+      await updateSignalStatus(user.uid, signalId, status, closePrice, profitLoss);
+      setSignals((prev) =>
+        prev.map((s) =>
+          s.id === signalId
+            ? {
+                ...s,
+                status,
+                closePrice: closePrice !== undefined ? closePrice : s.closePrice,
+                profitLoss: profitLoss !== undefined ? profitLoss : s.profitLoss,
+                updatedAt: new Date(),
+              }
+            : s
+        )
+      );
+      showToast(`Trade updated to ${status.replace('_', ' ')}`);
+    },
+    [user, showToast]
+  );
+
+  const handleDeleteSignal = useCallback(
+    async (signalId: string) => {
+      if (!user) return;
+      await deleteSavedSignal(user.uid, signalId);
+      setSignals((prev) => prev.filter((s) => s.id !== signalId));
+      showToast('Trade removed');
+    },
+    [user, showToast]
+  );
+
+  const openChartForPair = useCallback((symbol: string) => {
+    setSelectedSymbol(symbol);
+    setActiveTab('CHART');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const openTradeForPair = useCallback((symbol: string) => {
+    setSelectedSymbol(symbol);
+    setAutoTriggerTrade(true);
+    setActiveTab('TRADE');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  return (
+    <div
+      className={`flex flex-col ${activeTab === 'CHART' ? 'h-dvh overflow-hidden' : 'min-h-screen'}`}
+      style={{ backgroundColor: 'var(--bg)', color: 'var(--text-bright)' }}
+    >
+      {/* Fixed Header */}
+      <TopHeader
+        isAuthenticated={Boolean(user)}
+        userEmail={user?.email ?? null}
+        onSignIn={handleSignIn}
+        onSignOut={handleSignOut}
+      />
+
+      {/* Main Content */}
+      <main
+        className={`flex-1 w-full mx-auto ${
+          activeTab === 'CHART'
+            ? 'flex flex-col min-h-0 max-w-none px-2 sm:px-3 pt-[68px] pb-[calc(76px+env(safe-area-inset-bottom))]'
+            : 'max-w-7xl px-4 sm:px-6 pt-[74px] pb-24'
+        }`}
+      >
+        {activeTab === 'QUOTES' && (
+          <QuotesView
+            quotes={quotes}
+            loading={quotesLoading}
+            connectionStatus={connectionStatus}
+            lastUpdated={lastUpdated}
+            provider={provider}
+            onRefresh={fetchQuotes}
+            onSelectPair={openChartForPair}
+            onAnalyzePair={openTradeForPair}
+          />
+        )}
+
+        {activeTab === 'CHART' && (
+          <ChartView
+            symbol={selectedSymbol}
+            timeframe={selectedTimeframe}
+            quote={activeQuote}
+            prefs={prefs}
+            latestAnalysis={analysis}
+            analyzing={analyzing}
+            analysisError={analysisError}
+            isAuthenticated={Boolean(user)}
+            onChangeSymbol={setSelectedSymbol}
+            onChangeTimeframe={setSelectedTimeframe}
+            onUpdatePrefs={handleUpdatePrefs}
+            onAnalyzeChart={handleRunAnalysis}
+            onSaveSignal={handleSaveSignal}
+            onSignIn={handleSignIn}
+            onOpenTrade={() => {
+              setAutoTriggerTrade(false);
+              setActiveTab('TRADE');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          />
+        )}
+
+        {activeTab === 'TRADE' && (
+          <TradeView
+            symbol={selectedSymbol}
+            timeframe={selectedTimeframe}
+            quote={activeQuote}
+            prefs={prefs}
+            analysis={analysis}
+            analyzing={analyzing}
+            error={analysisError}
+            isAuthenticated={Boolean(user)}
+            onChangeSymbol={setSelectedSymbol}
+            onChangeTimeframe={setSelectedTimeframe}
+            onRunAnalysis={handleRunAnalysis}
+            onSaveSignal={handleSaveSignal}
+            onSignIn={handleSignIn}
+            onOpenChart={() => openChartForPair(selectedSymbol)}
+            onUpdatePrefs={handleUpdatePrefs}
+            autoTrigger={autoTriggerTrade}
+            onAutoTriggerConsumed={() => setAutoTriggerTrade(false)}
+          />
+        )}
+
+        {activeTab === 'HISTORY' && (
+          <HistoryView
+            signals={signals}
+            loading={signalsLoading}
+            isAuthenticated={Boolean(user)}
+            authReady={authReady}
+            onSignIn={handleSignIn}
+            onRefresh={handleRefreshHistory}
+            onUpdateStatus={handleUpdateSignalStatus}
+            onDelete={handleDeleteSignal}
+            onOpenPair={openChartForPair}
+            onOpenScanner={() => {
+              setAutoTriggerTrade(false);
+              setActiveTab('TRADE');
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          />
+        )}
+
+        {activeTab === 'SETTINGS' && (
+          <SettingsView
+            prefs={prefs}
+            connectionStatus={connectionStatus}
+            lastUpdated={lastUpdated}
+            isAuthenticated={Boolean(user)}
+            userEmail={user?.email ?? null}
+            userName={user?.displayName ?? null}
+            onUpdatePrefs={handleUpdatePrefs}
+            onSavePrefsToCloud={handleSavePrefsToCloud}
+            onSignIn={handleSignIn}
+            onSignOut={handleSignOut}
+            onNotify={showToast}
+          />
+        )}
+      </main>
+
+      {/* Non-blocking Toast */}
+      {toast && (
+        <div
+          role="status"
+          className="fixed top-[68px] right-4 left-4 sm:left-auto sm:max-w-sm z-50 px-4 py-3 border text-xs font-bold tracking-wide app-btn"
+          style={
+            toast.tone === 'red'
+              ? {
+                  backgroundColor: 'var(--bg)',
+                  borderColor: 'var(--negative)',
+                  color: 'var(--negative)',
+                  boxShadow: '0 0 14px rgba(255, 51, 79, 0.25)',
+                }
+              : {
+                  backgroundColor: 'var(--bg)',
+                  borderColor: 'var(--accent)',
+                  color: 'var(--accent)',
+                  boxShadow: '0 0 14px var(--glow-color)',
+                }
+          }
+        >
+          {toast.text}
+        </div>
+      )}
+
+      {/* Fixed 5-Button Bottom Navigation */}
+      <BottomNav
+        activeTab={activeTab}
+        onChange={(tab) => {
+          setActiveTab(tab);
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }}
+      />
+    </div>
+  );
+}

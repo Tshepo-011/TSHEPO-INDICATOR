@@ -1,0 +1,261 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---- Primitive Helpers ----
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidPair(val) {
+      return val is string && val in [
+        'EURUSD', 'GBPUSD', 'USDJPY', 'USDCHF', 'AUDUSD', 'USDCAD', 'NZDUSD',
+        'EURJPY', 'GBPJPY', 'EURZAR', 'USDZAR', 'GBPZAR',
+        'XAUUSD', 'XAGUSD', 'NAS100', 'US30', 'BTCUSD', 'ETHUSD'
+      ];
+    }
+
+    function isValidTimeframe(val) {
+      return val is string && val in ['M1', 'M5', 'M15', 'M30', 'H1', 'H4', 'D1', 'W1'];
+    }
+
+    function isValidDirection(val) {
+      return val is string && val in ['BUY', 'SELL', 'WAIT'];
+    }
+
+    function isValidHtfTrend(val) {
+      return val is string && val in ['BULLISH', 'BEARISH', 'RANGING', 'INSUFFICIENT_DATA'];
+    }
+
+    function isValidSignalStatus(val) {
+      return val is string && val in [
+        'ACTIVE', 'TP1_HIT', 'TP2_HIT', 'TP3_HIT', 'SL_HIT', 'INVALIDATED', 'CLOSED', 'WAIT_LOG'
+      ];
+    }
+
+    function isTerminalSignalStatus(val) {
+      return val in ['TP3_HIT', 'SL_HIT', 'INVALIDATED', 'CLOSED'];
+    }
+
+    function isValidTheme(val) {
+      return val is string && val in ['lime', 'matrix', 'oldschool', 'neon', 'mono', 'sunset'];
+    }
+
+    function isValidButtonShape(val) {
+      return val is string && val in ['rounded', 'pill', 'square', 'soft'];
+    }
+
+    function isValidTradingStyle(val) {
+      return val is string && val in ['SCALPING', 'DAY TRADING', 'SWING', 'POSITION', 'NEWS TRADING'];
+    }
+
+    function isValidStrategyList(val) {
+      return val is list
+        && val.size() <= 11
+        && val.hasOnly([
+          'AI Strategy',
+          'Smart Money Concepts',
+          'ICT',
+          'Supply & Demand',
+          'Price Action',
+          'Break of Structure',
+          'Order Blocks',
+          'Liquidity Sweeps',
+          'Fibonacci Retracement',
+          'Trend Following',
+          'Mean Reversion'
+        ]);
+    }
+
+    function isFiniteNonNegative(val) {
+      return (val is int || val is float) && val >= 0 && val <= 100000000;
+    }
+
+    function isFiniteSigned(val) {
+      return (val is int || val is float) && val >= -100000000 && val <= 100000000;
+    }
+
+    // ---- Validation Blueprints ----
+    function isValidTradingSignal(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'pair', 'timeframe', 'direction', 'entryPrice', 'stopLoss',
+          'tp1', 'tp2', 'tp3', 'riskRewardRatio', 'confidenceScore',
+          'higherTimeframeTrend', 'invalidationLevel', 'summary', 'status',
+          'marketPriceAtSignal', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'pair', 'timeframe', 'direction', 'entryPrice', 'stopLoss',
+          'tp1', 'tp2', 'tp3', 'riskRewardRatio', 'confidenceScore',
+          'higherTimeframeTrend', 'invalidationLevel', 'summary', 'status',
+          'marketPriceAtSignal', 'closePrice', 'profitLoss', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && isValidPair(data.pair)
+        && isValidTimeframe(data.timeframe)
+        && isValidDirection(data.direction)
+        && isFiniteNonNegative(data.entryPrice)
+        && isFiniteNonNegative(data.stopLoss)
+        && isFiniteNonNegative(data.tp1)
+        && isFiniteNonNegative(data.tp2)
+        && isFiniteNonNegative(data.tp3)
+        && isFiniteNonNegative(data.marketPriceAtSignal)
+        && (!('closePrice' in data) || isFiniteNonNegative(data.closePrice))
+        && (!('profitLoss' in data) || isFiniteSigned(data.profitLoss))
+        && data.riskRewardRatio is string
+        && data.riskRewardRatio.size() >= 1
+        && data.riskRewardRatio.size() <= 32
+        && (data.confidenceScore is int || data.confidenceScore is float)
+        && data.confidenceScore >= 0
+        && data.confidenceScore <= 100
+        && isValidHtfTrend(data.higherTimeframeTrend)
+        && data.invalidationLevel is string
+        && data.invalidationLevel.size() >= 1
+        && data.invalidationLevel.size() <= 160
+        && data.summary is string
+        && data.summary.size() >= 1
+        && data.summary.size() <= 800
+        && isValidSignalStatus(data.status)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTerminalPreferences(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'refreshIntervalSec', 'defaultPair', 'defaultTimeframe',
+          'showEma20', 'showEma50', 'showEma200', 'showRsi', 'showMacd',
+          'showVolume', 'showSupportResistance', 'showTrendlines', 'showFibonacci',
+          'notifySignals', 'notifyAlerts', 'darkTheme', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'refreshIntervalSec', 'defaultPair', 'defaultTimeframe',
+          'theme', 'buttonShape', 'riskRewardTarget', 'tradingStyle', 'selectedStrategies',
+          'showEma20', 'showEma50', 'showEma200', 'showRsi', 'showMacd',
+          'showVolume', 'showSupportResistance', 'showTrendlines', 'showFibonacci',
+          'notifySignals', 'notifyAlerts', 'darkTheme', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && (data.refreshIntervalSec is int || data.refreshIntervalSec is float)
+        && data.refreshIntervalSec >= 10
+        && data.refreshIntervalSec <= 300
+        && isValidPair(data.defaultPair)
+        && isValidTimeframe(data.defaultTimeframe)
+        && (!('theme' in data) || isValidTheme(data.theme))
+        && (!('buttonShape' in data) || isValidButtonShape(data.buttonShape))
+        && (!('riskRewardTarget' in data) || ((data.riskRewardTarget is int || data.riskRewardTarget is float) && data.riskRewardTarget >= 1 && data.riskRewardTarget <= 5))
+        && (!('tradingStyle' in data) || isValidTradingStyle(data.tradingStyle))
+        && (!('selectedStrategies' in data) || isValidStrategyList(data.selectedStrategies))
+        && data.showEma20 is bool
+        && data.showEma50 is bool
+        && data.showEma200 is bool
+        && data.showRsi is bool
+        && data.showMacd is bool
+        && data.showVolume is bool
+        && data.showSupportResistance is bool
+        && data.showTrendlines is bool
+        && data.showFibonacci is bool
+        && data.notifySignals is bool
+        && data.notifyAlerts is bool
+        && data.darkTheme is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // ---- Private User Signal & Trade History ----
+    match /users/{userId}/signals/{signalId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(signalId);
+
+      allow list: if isOwner(userId)
+        && isValidId(userId)
+        && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidId(signalId)
+        && isValidTradingSignal(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidTradingSignal(incoming(), userId)
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidId(signalId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && !isTerminalSignalStatus(existing().status)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'closePrice', 'profitLoss', 'updatedAt']);
+
+      allow delete: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && isValidId(signalId)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    // ---- Private User Terminal Preferences ----
+    match /users/{userId}/preferences/{prefId} {
+      allow get: if isOwner(userId) && isValidId(userId) && prefId == 'terminal';
+
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isOwner(userId)
+        && isValidId(userId)
+        && prefId == 'terminal'
+        && isValidTerminalPreferences(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidTerminalPreferences(incoming(), userId)
+        && isOwner(userId)
+        && isValidId(userId)
+        && prefId == 'terminal'
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'refreshIntervalSec', 'defaultPair', 'defaultTimeframe',
+          'theme', 'buttonShape', 'riskRewardTarget', 'tradingStyle', 'selectedStrategies',
+          'showEma20', 'showEma50', 'showEma200', 'showRsi', 'showMacd',
+          'showVolume', 'showSupportResistance', 'showTrendlines', 'showFibonacci',
+          'notifySignals', 'notifyAlerts', 'darkTheme', 'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+  }
+}

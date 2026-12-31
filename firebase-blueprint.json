@@ -1,0 +1,165 @@
+{
+  "entities": {
+    "TradingSignal": {
+      "title": "TradingSignal",
+      "description": "A saved AI-generated trading analysis signal or trade record stored privately per user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who saved this signal.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "pair": {
+          "type": "string",
+          "description": "Market instrument symbol.",
+          "enum": [
+            "EURUSD", "GBPUSD", "USDJPY", "USDCHF", "AUDUSD", "USDCAD", "NZDUSD",
+            "EURJPY", "GBPJPY", "EURZAR", "USDZAR", "GBPZAR",
+            "XAUUSD", "XAGUSD", "NAS100", "US30", "BTCUSD", "ETHUSD"
+          ]
+        },
+        "timeframe": {
+          "type": "string",
+          "description": "Chart timeframe used for analysis.",
+          "enum": ["M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1"]
+        },
+        "direction": {
+          "type": "string",
+          "description": "Trade signal direction.",
+          "enum": ["BUY", "SELL", "WAIT"]
+        },
+        "entryPrice": {
+          "type": "number",
+          "description": "Suggested entry price (or current price when WAIT)."
+        },
+        "closePrice": {
+          "type": "number",
+          "description": "Closing price when the trade is closed (0 while open)."
+        },
+        "profitLoss": {
+          "type": "number",
+          "description": "Realized profit or loss value for closed trade (0 while open)."
+        },
+        "stopLoss": {
+          "type": "number",
+          "description": "Stop loss price (0 when WAIT)."
+        },
+        "tp1": { "type": "number", "description": "Take profit level 1 (0 when WAIT)." },
+        "tp2": { "type": "number", "description": "Take profit level 2 (0 when WAIT)." },
+        "tp3": { "type": "number", "description": "Take profit level 3 (0 when WAIT)." },
+        "riskRewardRatio": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "confidenceScore": {
+          "type": "number",
+          "description": "Confluence score between 0 and 100 (not win probability)."
+        },
+        "higherTimeframeTrend": {
+          "type": "string",
+          "enum": ["BULLISH", "BEARISH", "RANGING", "INSUFFICIENT_DATA"]
+        },
+        "invalidationLevel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 800
+        },
+        "status": {
+          "type": "string",
+          "enum": ["ACTIVE", "TP1_HIT", "TP2_HIT", "TP3_HIT", "SL_HIT", "INVALIDATED", "CLOSED", "WAIT_LOG"]
+        },
+        "marketPriceAtSignal": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "pair", "timeframe", "direction", "entryPrice", "stopLoss",
+        "tp1", "tp2", "tp3", "riskRewardRatio", "confidenceScore",
+        "higherTimeframeTrend", "invalidationLevel", "summary", "status",
+        "marketPriceAtSignal", "createdAt", "updatedAt"
+      ]
+    },
+    "TerminalPreferences": {
+      "title": "TerminalPreferences",
+      "description": "Private user configuration for the TSHEPO INDICATOR terminal. Never stores broker passwords.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "refreshIntervalSec": { "type": "number" },
+        "defaultPair": {
+          "type": "string",
+          "enum": [
+            "EURUSD", "GBPUSD", "USDJPY", "USDCHF", "AUDUSD", "USDCAD", "NZDUSD",
+            "EURJPY", "GBPJPY", "EURZAR", "USDZAR", "GBPZAR",
+            "XAUUSD", "XAGUSD", "NAS100", "US30", "BTCUSD", "ETHUSD"
+          ]
+        },
+        "defaultTimeframe": {
+          "type": "string",
+          "enum": ["M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1"]
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["lime", "matrix", "oldschool", "neon", "mono", "sunset"]
+        },
+        "buttonShape": {
+          "type": "string",
+          "enum": ["rounded", "pill", "square", "soft"]
+        },
+        "riskRewardTarget": { "type": "number" },
+        "tradingStyle": {
+          "type": "string",
+          "enum": ["SCALPING", "DAY TRADING", "SWING", "POSITION", "NEWS TRADING"]
+        },
+        "selectedStrategies": {
+          "type": "array",
+          "description": "Up to 10 active strategy labels."
+        },
+        "showEma20": { "type": "boolean" },
+        "showEma50": { "type": "boolean" },
+        "showEma200": { "type": "boolean" },
+        "showRsi": { "type": "boolean" },
+        "showMacd": { "type": "boolean" },
+        "showVolume": { "type": "boolean" },
+        "showSupportResistance": { "type": "boolean" },
+        "showTrendlines": { "type": "boolean" },
+        "showFibonacci": { "type": "boolean" },
+        "notifySignals": { "type": "boolean" },
+        "notifyAlerts": { "type": "boolean" },
+        "darkTheme": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "refreshIntervalSec", "defaultPair", "defaultTimeframe",
+        "showEma20", "showEma50", "showEma200", "showRsi", "showMacd",
+        "showVolume", "showSupportResistance", "showTrendlines", "showFibonacci",
+        "notifySignals", "notifyAlerts", "darkTheme", "createdAt", "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/signals/{signalId}": {
+      "schema": { "$ref": "#/entities/TradingSignal" },
+      "description": "Private signal & trade history documents owned by a specific authenticated user."
+    },
+    "/users/{userId}/preferences/terminal": {
+      "schema": { "$ref": "#/entities/TerminalPreferences" },
+      "description": "Private terminal preferences including theme, button shape, R:R, trading style, and selected strategies."
+    }
+  }
+}

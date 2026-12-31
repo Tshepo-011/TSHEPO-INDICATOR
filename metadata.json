@@ -1,0 +1,6 @@
+{
+  "name": "TSHEPO INDICATOR",
+  "description": "Professional forex, metals, indices, and crypto trading terminal with real market data, interactive candlestick charts, AI trade analysis, and persistent signal history.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
