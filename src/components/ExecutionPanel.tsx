@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -32,24 +32,139 @@ export type ExecutionStatusLabel =
   | 'Expired'
   | 'MT5 offline';
 
-const TERMINAL_STATUSES: ExecutionStatusLabel[] = [
+const CLOUDFLARE_EXECUTE_URL =
+  'https://tshepo-trading-bridge.tshepoclipping730.workers.dev/api/execute';
+
+const FIXED_LOT_SIZE = 0.01;
+const MIN_TRADES = 1;
+const MAX_TRADES = 10;
+
+const KNOWN_STATUSES: ExecutionStatusLabel[] = [
+  'Waiting for execution',
+  'Sending command',
+  'Command queued',
+  'MT5 connected',
+  'MT5 received command',
+  'Executing demo orders',
+  'Partially executed',
   'Successfully executed',
   'Rejected',
   'Expired',
   'MT5 offline',
 ];
 
-const POLLABLE_STATUSES: ExecutionStatusLabel[] = [
-  'Command queued',
-  'MT5 connected',
-  'MT5 received command',
-  'Executing demo orders',
-  'Partially executed',
-];
+function sanitizeServerText(input: string): string {
+  return input
+    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[TOKEN REDACTED]')
+    .replace(/("?(?:token|secret|password|deviceToken|bridgeSecret|authorization|apiKey)"?\s*[:=]\s*)"?[^",\s}]+"?/gi, '$1"[REDACTED]"')
+    .trim()
+    .slice(0, 320);
+}
 
-const FIXED_LOT_SIZE = 0.01;
-const MIN_TRADES = 1;
-const MAX_TRADES = 10;
+function sanitizeJsonForDisplay(value: unknown): string {
+  try {
+    return sanitizeServerText(JSON.stringify(value));
+  } catch {
+    return '';
+  }
+}
+
+function isConfirmedMt5Execution(data: Record<string, unknown>): boolean {
+  const statusStr = typeof data.status === 'string' ? data.status.toLowerCase() : '';
+  const hasConfirmFlag =
+    data.mt5Confirmed === true ||
+    data.confirmedByMt5 === true ||
+    (data.executionSource === 'mt5' && data.executed === true);
+  if (hasConfirmFlag && (data.executed === true || statusStr.includes('executed'))) {
+    return true;
+  }
+  return false;
+}
+
+function mapCloudflareStatus(
+  httpStatus: number,
+  ok: boolean,
+  data: Record<string, unknown>
+): ExecutionStatusLabel {
+  const rawStatus = typeof data.status === 'string' ? data.status.trim() : '';
+
+  if (ok) {
+    if (isConfirmedMt5Execution(data)) {
+      return 'Successfully executed';
+    }
+    if (rawStatus.toLowerCase() === 'partially executed' && Number(data.executedCount) > 0) {
+      return 'Partially executed';
+    }
+    // Never show "Successfully executed" unless MT5 actually confirmed execution
+    if (rawStatus.toLowerCase() === 'successfully executed' || rawStatus.toLowerCase() === 'executed') {
+      return 'Command queued';
+    }
+    const matched = KNOWN_STATUSES.find((s) => s.toLowerCase() === rawStatus.toLowerCase());
+    if (matched && matched !== 'Successfully executed' && matched !== 'Waiting for execution') {
+      return matched;
+    }
+    return 'Command queued';
+  }
+
+  if (httpStatus === 503 || rawStatus.toLowerCase() === 'mt5 offline') {
+    return 'MT5 offline';
+  }
+  if (rawStatus.toLowerCase() === 'expired') {
+    return 'Expired';
+  }
+  return 'Rejected';
+}
+
+function buildStatusMessage(
+  httpStatus: number,
+  ok: boolean,
+  data: Record<string, unknown>,
+  rawText: string
+): string {
+  const backendDetailRaw =
+    typeof data.message === 'string'
+      ? data.message
+      : typeof data.error === 'string'
+        ? data.error
+        : typeof data.reason === 'string'
+          ? data.reason
+          : rawText;
+  const detail = backendDetailRaw ? sanitizeServerText(backendDetailRaw) : '';
+
+  if (ok) {
+    if (isConfirmedMt5Execution(data)) {
+      return detail || `HTTP ${httpStatus} — Execution confirmed by MT5.`;
+    }
+    return (
+      detail ||
+      `HTTP ${httpStatus} — Command accepted by Cloudflare Worker. Awaiting MT5 confirmation; not marked executed.`
+    );
+  }
+
+  switch (httpStatus) {
+    case 401:
+      return detail
+        ? `HTTP 401 — Unauthorized: ${detail}`
+        : 'HTTP 401 — Unauthorized: Your Firebase login token was rejected or expired. Please sign in again.';
+    case 403:
+      return detail
+        ? `HTTP 403 — Forbidden: ${detail}`
+        : 'HTTP 403 — Forbidden: Your account is not authorized to execute trades on the bridge.';
+    case 400:
+      return detail
+        ? `HTTP 400 — Bad Request: ${detail}`
+        : 'HTTP 400 — Bad Request: The backend rejected the submitted trade parameters.';
+    case 423:
+      return detail
+        ? `HTTP 423 — Trading Locked: ${detail}`
+        : 'HTTP 423 — Trading Locked: Execution is currently disabled on the Cloudflare Worker. No order was placed.';
+    default:
+      return detail
+        ? `HTTP ${httpStatus} — ${detail}`
+        : `Cloudflare Worker returned HTTP ${httpStatus}. No order was executed.`;
+  }
+}
 
 interface BridgeStatus {
   reachable: boolean;
@@ -69,6 +184,8 @@ interface ExecutionResult {
   requestId: string;
   status: ExecutionStatusLabel;
   message: string;
+  httpStatus?: number;
+  rawResponse?: string;
   executedCount?: number;
   updatedAt?: string;
 }
@@ -156,7 +273,6 @@ export function ExecutionPanel({
     status: 'Waiting for execution',
     message: 'Review levels and choose 1 to 10 demo orders before executing.',
   });
-  const pollTimerRef = useRef<number | null>(null);
 
   const totalVolume = Number((tradesCount * FIXED_LOT_SIZE).toFixed(2));
   const isBuy = analysis.decision === 'BUY';
@@ -183,10 +299,6 @@ export function ExecutionPanel({
 
   // Reset execution panel whenever a new scanner signal arrives
   useEffect(() => {
-    if (pollTimerRef.current) {
-      window.clearInterval(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
     setConfirmOpen(false);
     setPendingRequestId('');
     setSubmitting(false);
@@ -196,54 +308,6 @@ export function ExecutionPanel({
       message: 'Review levels and choose 1 to 10 demo orders before executing.',
     });
   }, [analysis.analyzedAt, analysis.pair, analysis.timeframe]);
-
-  // Poll confirmed backend execution status while command is in flight
-  useEffect(() => {
-    if (!execution.requestId || !POLLABLE_STATUSES.includes(execution.status)) {
-      if (pollTimerRef.current) {
-        window.clearInterval(pollTimerRef.current);
-        pollTimerRef.current = null;
-      }
-      return;
-    }
-
-    const pollOnce = async () => {
-      if (!auth.currentUser) return;
-      try {
-        const token = await auth.currentUser.getIdToken();
-        const res = await fetch(`/api/execution/status/${encodeURIComponent(execution.requestId)}`, {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!res.ok) return;
-        const data = await res.json();
-        if (data?.status) {
-          setExecution({
-            requestId: data.requestId || execution.requestId,
-            status: data.status as ExecutionStatusLabel,
-            message: data.message || `Status: ${data.status}`,
-            executedCount: typeof data.executedCount === 'number' ? data.executedCount : undefined,
-            updatedAt: data.updatedAt,
-          });
-          if (TERMINAL_STATUSES.includes(data.status)) {
-            if (pollTimerRef.current) {
-              window.clearInterval(pollTimerRef.current);
-              pollTimerRef.current = null;
-            }
-          }
-        }
-      } catch {
-        // Keep last confirmed backend status
-      }
-    };
-
-    pollTimerRef.current = window.setInterval(pollOnce, 4000);
-    return () => {
-      if (pollTimerRef.current) {
-        window.clearInterval(pollTimerRef.current);
-        pollTimerRef.current = null;
-      }
-    };
-  }, [execution.requestId, execution.status]);
 
   const handleOpenConfirm = () => {
     if (!isAuthenticated) {
@@ -267,62 +331,81 @@ export function ExecutionPanel({
     setExecution({
       requestId: pendingRequestId,
       status: 'Sending command',
-      message: 'Sending validated DEMO order request to the secure backend...',
+      message: 'Authenticating session and sending command to Cloudflare Worker...',
     });
 
     try {
-      const token = await auth.currentUser.getIdToken();
-      const res = await fetch('/api/execution/submit', {
+      // Always request a fresh Firebase ID token; never log or render it.
+      const idToken = await auth.currentUser.getIdToken(true);
+
+      // Do not send lotSize — the backend enforces the fixed 0.01 lot size.
+      const payload = {
+        symbol: analysis.pair,
+        direction: analysis.decision,
+        entry: analysis.entryPrice,
+        stopLoss: analysis.stopLoss,
+        takeProfit: analysis.tp1,
+        timeframe: analysis.timeframe,
+        numberOfTrades: tradesCount,
+      };
+
+      const res = await fetch(CLOUDFLARE_EXECUTE_URL, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
+          Authorization: `Bearer ${idToken}`,
         },
-        body: JSON.stringify({
-          requestId: pendingRequestId,
-          accountMode: 'DEMO',
-          confirmed: true,
-          symbol: analysis.pair,
-          direction: analysis.decision,
-          timeframe: analysis.timeframe,
-          entryPrice: analysis.entryPrice,
-          stopLoss: analysis.stopLoss,
-          takeProfit: analysis.tp1,
-          tp2: analysis.tp2,
-          tradesCount,
-          lotSize: FIXED_LOT_SIZE,
-          totalVolume,
-          analyzedAt: analysis.analyzedAt,
-        }),
+        body: JSON.stringify(payload),
       });
 
-      const contentType = res.headers.get('content-type') || '';
-      const data = contentType.includes('application/json') ? await res.json() : {};
+      const rawText = await res.text();
+      let data: Record<string, unknown> = {};
+      if (rawText) {
+        try {
+          const parsed = JSON.parse(rawText);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            data = parsed as Record<string, unknown>;
+          }
+        } catch {
+          // Response body was plain text, handled via rawText below
+        }
+      }
 
-      const status: ExecutionStatusLabel =
-        typeof data?.status === 'string'
-          ? (data.status as ExecutionStatusLabel)
-          : res.ok
-            ? 'Command queued'
-            : 'Rejected';
+      const returnedId =
+        typeof data.requestId === 'string' && data.requestId
+          ? data.requestId
+          : typeof data.id === 'string' && data.id
+            ? data.id
+            : typeof data.commandId === 'string' && data.commandId
+              ? data.commandId
+              : pendingRequestId;
+
+      const status = mapCloudflareStatus(res.status, res.ok, data);
+      const message = buildStatusMessage(res.status, res.ok, data, rawText);
+      const rawDisplay =
+        Object.keys(data).length > 0
+          ? sanitizeJsonForDisplay(data)
+          : sanitizeServerText(rawText);
 
       setExecution({
-        requestId: typeof data?.requestId === 'string' ? data.requestId : pendingRequestId,
+        requestId: returnedId,
         status,
-        message:
-          typeof data?.message === 'string'
-            ? data.message
-            : typeof data?.error === 'string'
-              ? data.error
-              : `Backend returned HTTP ${res.status}.`,
-        executedCount: typeof data?.executedCount === 'number' ? data.executedCount : undefined,
-        updatedAt: typeof data?.updatedAt === 'string' ? data.updatedAt : new Date().toISOString(),
+        message,
+        httpStatus: res.status,
+        rawResponse: rawDisplay || undefined,
+        executedCount: typeof data.executedCount === 'number' ? data.executedCount : undefined,
+        updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : new Date().toISOString(),
       });
     } catch (err) {
+      const errText = err instanceof Error ? err.message : 'Network error';
+      const isNetworkOrCors =
+        err instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(errText);
       setExecution({
         requestId: pendingRequestId,
         status: 'MT5 offline',
-        message: err instanceof Error ? err.message : 'Unable to reach execution backend.',
+        message: isNetworkOrCors
+          ? 'Network error: Unable to reach the Cloudflare Worker. Check your internet connection or verify this site origin is allowed by Worker CORS headers.'
+          : `Request failed: ${sanitizeServerText(errText)}`,
         updatedAt: new Date().toISOString(),
       });
     } finally {
@@ -525,11 +608,23 @@ export function ExecutionPanel({
         style={{ borderColor: statusMeta.border, backgroundColor: statusMeta.bg }}
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <StatusIcon className="w-4 h-4 shrink-0" style={{ color: statusMeta.color }} />
             <span className="text-xs font-bold tracking-wider uppercase" style={{ color: statusMeta.color }}>
               {execution.status}
             </span>
+            {typeof execution.httpStatus === 'number' && (
+              <span
+                className="px-1.5 py-0.5 rounded border text-[10px] font-mono font-bold tabular-nums"
+                style={{
+                  borderColor: statusMeta.border,
+                  color: statusMeta.color,
+                  backgroundColor: 'var(--bg)',
+                }}
+              >
+                HTTP {execution.httpStatus}
+              </span>
+            )}
           </div>
           {execution.requestId && (
             <span className="text-[10px] font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
@@ -540,6 +635,18 @@ export function ExecutionPanel({
         <p className="text-[11px] font-sans leading-relaxed" style={{ color: 'var(--text-bright)' }}>
           {execution.message}
         </p>
+        {execution.rawResponse && (
+          <div
+            className="rounded-lg border px-2.5 py-1.5 text-[10px] font-mono break-all"
+            style={{
+              backgroundColor: 'var(--bg)',
+              borderColor: 'var(--border)',
+              color: 'var(--text-muted)',
+            }}
+          >
+            Response: {execution.rawResponse}
+          </div>
+        )}
         {execution.executedCount !== undefined && execution.executedCount > 0 && (
           <div className="text-[10px] font-bold tracking-wider" style={{ color: 'var(--accent)' }}>
             DEMO ORDERS FILLED: {execution.executedCount} / {tradesCount}

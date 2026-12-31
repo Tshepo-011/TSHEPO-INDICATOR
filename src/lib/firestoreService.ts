@@ -5,12 +5,12 @@ import {
   getDoc,
   getDocs,
   limit,
-  orderBy,
   query,
   serverTimestamp,
   setDoc,
   Timestamp,
   updateDoc,
+  where,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase.ts';
 import type {
@@ -220,40 +220,45 @@ export async function saveSignalToHistory(
 export async function fetchUserSignals(userId: string): Promise<SavedSignal[]> {
   const path = `users/${userId}/signals`;
   try {
+    // Filter explicitly on ownerId to satisfy Firestore list security rules
+    // (rules are not filters). Sort newest-first client-side so no composite
+    // index on (ownerId, createdAt) is required.
     const q = query(
       collection(db, 'users', userId, 'signals'),
-      orderBy('createdAt', 'desc'),
+      where('ownerId', '==', userId),
       limit(100)
     );
     const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      const created = data.createdAt instanceof Timestamp ? data.createdAt.toDate() : null;
-      const updated = data.updatedAt instanceof Timestamp ? data.updatedAt.toDate() : null;
-      return {
-        id: d.id,
-        ownerId: String(data.ownerId || userId),
-        pair: String(data.pair || 'EURUSD'),
-        timeframe: (data.timeframe as Timeframe) || 'H1',
-        direction: (data.direction as SignalDirection) || 'WAIT',
-        entryPrice: Number(data.entryPrice || 0),
-        closePrice: Number(data.closePrice || 0),
-        profitLoss: Number(data.profitLoss || 0),
-        stopLoss: Number(data.stopLoss || 0),
-        tp1: Number(data.tp1 || 0),
-        tp2: Number(data.tp2 || 0),
-        tp3: Number(data.tp3 || 0),
-        riskRewardRatio: String(data.riskRewardRatio || '—'),
-        confidenceScore: Number(data.confidenceScore || 0),
-        higherTimeframeTrend: (data.higherTimeframeTrend as HigherTimeframeTrend) || 'INSUFFICIENT_DATA',
-        invalidationLevel: String(data.invalidationLevel || ''),
-        summary: String(data.summary || ''),
-        status: (data.status as SignalStatus) || 'ACTIVE',
-        marketPriceAtSignal: Number(data.marketPriceAtSignal || 0),
-        createdAt: created,
-        updatedAt: updated,
-      };
-    });
+    return snap.docs
+      .map((d) => {
+        const data = d.data();
+        const created = data.createdAt instanceof Timestamp ? data.createdAt.toDate() : null;
+        const updated = data.updatedAt instanceof Timestamp ? data.updatedAt.toDate() : null;
+        return {
+          id: d.id,
+          ownerId: String(data.ownerId || userId),
+          pair: String(data.pair || 'EURUSD'),
+          timeframe: (data.timeframe as Timeframe) || 'H1',
+          direction: (data.direction as SignalDirection) || 'WAIT',
+          entryPrice: Number(data.entryPrice || 0),
+          closePrice: Number(data.closePrice || 0),
+          profitLoss: Number(data.profitLoss || 0),
+          stopLoss: Number(data.stopLoss || 0),
+          tp1: Number(data.tp1 || 0),
+          tp2: Number(data.tp2 || 0),
+          tp3: Number(data.tp3 || 0),
+          riskRewardRatio: String(data.riskRewardRatio || '—'),
+          confidenceScore: Number(data.confidenceScore || 0),
+          higherTimeframeTrend: (data.higherTimeframeTrend as HigherTimeframeTrend) || 'INSUFFICIENT_DATA',
+          invalidationLevel: String(data.invalidationLevel || ''),
+          summary: String(data.summary || ''),
+          status: (data.status as SignalStatus) || 'ACTIVE',
+          marketPriceAtSignal: Number(data.marketPriceAtSignal || 0),
+          createdAt: created,
+          updatedAt: updated,
+        };
+      })
+      .sort((a, b) => (b.createdAt?.getTime() ?? 0) - (a.createdAt?.getTime() ?? 0));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
