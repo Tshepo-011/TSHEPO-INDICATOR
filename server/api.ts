@@ -149,8 +149,12 @@ const TWELVE_DATA_API_KEY = process.env.TWELVE_DATA_API_KEY?.trim() || '';
 let cachedAi: GoogleGenAI | null = null;
 let cachedAiKey: string | null = null;
 
+function getGeminiApiKey(): string {
+  return process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim() || '';
+}
+
 function getAiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const apiKey = getGeminiApiKey();
   if (!apiKey) return null;
   if (!cachedAi || cachedAiKey !== apiKey) {
     cachedAi = new GoogleGenAI({
@@ -674,7 +678,7 @@ apiRouter.get('/health', (_req: Request, res: Response) => {
       ? 'Twelve Data (Primary) + Yahoo Finance / Coinbase (Fallback)'
       : 'Yahoo Finance + Coinbase Exchange (Live Public Feed)',
     twelveDataConfigured: Boolean(TWELVE_DATA_API_KEY),
-    geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+    geminiConfigured: Boolean(getGeminiApiKey()),
     mt5BridgeConfigured: Boolean(MT5_BRIDGE_URL),
     encryptionActive: true,
     serverTime: new Date().toISOString(),
@@ -957,7 +961,8 @@ apiRouter.post('/analysis', async (req: Request, res: Response) => {
     const ai = getAiClient();
     if (!ai) {
       res.status(503).json({
-        error: 'GEMINI_API_KEY is not configured in server environment variables.',
+        error:
+          'GEMINI_API_KEY is missing on this server. Add GEMINI_API_KEY in Netlify → Site configuration → Environment variables (enable Functions scope / All scopes), then trigger a new deploy.',
       });
       return;
     }
