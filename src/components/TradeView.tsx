@@ -23,6 +23,7 @@ import {
 } from '../shared/markets.ts';
 import { ALL_STRATEGIES, TRADING_STYLES, type TradingStyle } from '../shared/themes.ts';
 import type { TerminalPreferences } from '../lib/firestoreService.ts';
+import { ExecutionPanel } from './ExecutionPanel.tsx';
 
 interface TradeViewProps {
   symbol: string;
@@ -611,6 +612,16 @@ export function TradeView({
             </div>
           )}
         </div>
+      )}
+
+      {/* DEMO-only Execution Panel after valid BUY / SELL signal */}
+      {!analyzing && currentAnalysis && (isBuy || isSell) && (
+        <ExecutionPanel
+          analysis={currentAnalysis}
+          decimals={instrument.decimals}
+          isAuthenticated={isAuthenticated}
+          onRequireAuth={onSignIn}
+        />
       )}
     </div>
   );

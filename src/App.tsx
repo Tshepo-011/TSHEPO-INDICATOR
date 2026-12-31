@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   auth,
-  signInWithGoogle,
   signOutUser,
   testFirestoreConnection,
 } from './lib/firebase.ts';
@@ -32,6 +31,8 @@ import { ChartView } from './components/ChartView.tsx';
 import { TradeView } from './components/TradeView.tsx';
 import { HistoryView } from './components/HistoryView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
+import { FundamentalsView } from './components/FundamentalsView.tsx';
+import { AuthModal } from './components/AuthModal.tsx';
 
 const PREFS_CACHE_KEY = 'tshepo_indicator_prefs_v3';
 
@@ -74,6 +75,7 @@ function buildInitialQuotes(): QuoteData[] {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('QUOTES');
+  const [showFundamentals, setShowFundamentals] = useState<boolean>(false);
   const [prefs, setPrefs] = useState<TerminalPreferences>(readCachedPrefs);
   const [selectedSymbol, setSelectedSymbol] = useState<string>(() => readCachedPrefs().defaultPair);
   const [selectedTimeframe, setSelectedTimeframe] = useState<Timeframe>(
@@ -95,6 +97,8 @@ export default function App() {
 
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState<boolean>(false);
+  const [authModalOpen, setAuthModalOpen] = useState<boolean>(false);
+  const [authModalReason, setAuthModalReason] = useState<string | undefined>(undefined);
   const [signals, setSignals] = useState<SavedSignal[]>([]);
   const [signalsLoading, setSignalsLoading] = useState<boolean>(false);
 
@@ -244,6 +248,32 @@ export default function App() {
           saveSignalToHistory(user.uid, result)
             .then((saved) => setSignals((prev) => [saved, ...prev]))
             .catch((err) => console.error('Auto-log scan history error:', err));
+        } else {
+          const now = new Date();
+          const localSaved: SavedSignal = {
+            id: `local_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            ownerId: 'local',
+            pair: result.pair,
+            timeframe: result.timeframe,
+            direction: result.decision,
+            entryPrice: result.entryPrice,
+            closePrice: 0,
+            profitLoss: 0,
+            stopLoss: result.stopLoss,
+            tp1: result.tp1,
+            tp2: result.tp2,
+            tp3: result.tp3,
+            riskRewardRatio: result.riskRewardRatio,
+            confidenceScore: result.confidenceScore,
+            higherTimeframeTrend: result.higherTimeframeTrend,
+            invalidationLevel: result.invalidationLevel,
+            summary: result.reasons.join(' | ') || result.marketStructure || 'Analysis logged',
+            status: result.decision === 'WAIT' ? 'WAIT_LOG' : 'ACTIVE',
+            marketPriceAtSignal: result.currentPrice ?? result.entryPrice,
+            createdAt: now,
+            updatedAt: now,
+          };
+          setSignals((prev) => [localSaved, ...prev]);
         }
         if (prefs.notifySignals) {
           showToast(
@@ -262,14 +292,14 @@ export default function App() {
     [prefs.notifySignals, prefs.riskRewardTarget, prefs.selectedStrategies, prefs.tradingStyle, showToast, user]
   );
 
-  const handleSignIn = useCallback(async () => {
-    try {
-      await signInWithGoogle();
-      showToast('Signed in with Google');
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Sign-in cancelled', 'red');
-    }
-  }, [showToast]);
+  const openAuthModal = useCallback((reason?: string) => {
+    setAuthModalReason(reason);
+    setAuthModalOpen(true);
+  }, []);
+
+  const handleSignIn = useCallback(() => {
+    openAuthModal();
+  }, [openAuthModal]);
 
   const handleSignOut = useCallback(async () => {
     await signOutUser();
@@ -280,14 +310,14 @@ export default function App() {
   const handleSaveSignal = useCallback(
     async (result: TradeAnalysisResult) => {
       if (!user) {
-        await handleSignIn();
+        openAuthModal('Sign in to save scanner signals to your cloud history.');
         return;
       }
       const saved = await saveSignalToHistory(user.uid, result);
       setSignals((prev) => [saved, ...prev]);
       showToast(`${saved.pair} ${saved.direction} saved to History`);
     },
-    [user, handleSignIn, showToast]
+    [user, openAuthModal, showToast]
   );
 
   const handleRefreshHistory = useCallback(async () => {
@@ -303,8 +333,9 @@ export default function App() {
 
   const handleUpdateSignalStatus = useCallback(
     async (signalId: string, status: SignalStatus, closePrice?: number, profitLoss?: number) => {
-      if (!user) return;
-      await updateSignalStatus(user.uid, signalId, status, closePrice, profitLoss);
+      if (user && !signalId.startsWith('local_')) {
+        await updateSignalStatus(user.uid, signalId, status, closePrice, profitLoss);
+      }
       setSignals((prev) =>
         prev.map((s) =>
           s.id === signalId
@@ -325,13 +356,25 @@ export default function App() {
 
   const handleDeleteSignal = useCallback(
     async (signalId: string) => {
-      if (!user) return;
-      await deleteSavedSignal(user.uid, signalId);
+      if (user && !signalId.startsWith('local_')) {
+        await deleteSavedSignal(user.uid, signalId);
+      }
       setSignals((prev) => prev.filter((s) => s.id !== signalId));
-      showToast('Trade removed');
+      showToast('Scan removed');
     },
     [user, showToast]
   );
+
+  const handleClearAllSignals = useCallback(async () => {
+    const remoteIds = user
+      ? signals.filter((s) => !s.id.startsWith('local_')).map((s) => s.id)
+      : [];
+    if (user && remoteIds.length > 0) {
+      await Promise.all(remoteIds.map((id) => deleteSavedSignal(user.uid, id)));
+    }
+    setSignals([]);
+    showToast('Scan history cleared');
+  }, [user, signals, showToast]);
 
   const openChartForPair = useCallback((symbol: string) => {
     setSelectedSymbol(symbol);
@@ -429,6 +472,7 @@ export default function App() {
         {activeTab === 'HISTORY' && (
           <HistoryView
             signals={signals}
+            quotes={quotes}
             loading={signalsLoading}
             isAuthenticated={Boolean(user)}
             authReady={authReady}
@@ -436,6 +480,7 @@ export default function App() {
             onRefresh={handleRefreshHistory}
             onUpdateStatus={handleUpdateSignalStatus}
             onDelete={handleDeleteSignal}
+            onClearAll={handleClearAllSignals}
             onOpenPair={openChartForPair}
             onOpenScanner={() => {
               setAutoTriggerTrade(false);
@@ -445,7 +490,7 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'SETTINGS' && (
+        {activeTab === 'SETTINGS' && !showFundamentals && (
           <SettingsView
             prefs={prefs}
             connectionStatus={connectionStatus}
@@ -458,6 +503,19 @@ export default function App() {
             onSignIn={handleSignIn}
             onSignOut={handleSignOut}
             onNotify={showToast}
+            onOpenFundamentals={() => {
+              setShowFundamentals(true);
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
+          />
+        )}
+
+        {activeTab === 'SETTINGS' && showFundamentals && (
+          <FundamentalsView
+            onBack={() => {
+              setShowFundamentals(false);
+              window.scrollTo({ top: 0, behavior: 'smooth' });
+            }}
           />
         )}
       </main>
@@ -491,9 +549,18 @@ export default function App() {
       <BottomNav
         activeTab={activeTab}
         onChange={(tab) => {
+          setShowFundamentals(false);
           setActiveTab(tab);
           window.scrollTo({ top: 0, behavior: 'smooth' });
         }}
+      />
+
+      {/* Email / Password & Google Authentication Modal */}
+      <AuthModal
+        open={authModalOpen}
+        reason={authModalReason}
+        onClose={() => setAuthModalOpen(false)}
+        onAuthenticated={(message) => showToast(message)}
       />
     </div>
   );

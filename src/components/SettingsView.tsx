@@ -1,32 +1,32 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
-  AlertTriangle,
+  Calendar,
   Check,
-  Link2,
+  ChevronRight,
+  Lock,
+  RefreshCw,
   Save,
   ShieldCheck,
-  Unplug,
-  X,
 } from 'lucide-react';
-import { auth } from '../lib/firebase.ts';
 import {
   ALL_STRATEGIES,
   TRADING_STYLES,
 } from '../shared/themes.ts';
 import type { TerminalPreferences } from '../lib/firestoreService.ts';
 
-interface Mt5ConnectionState {
-  configured: boolean;
-  connected: boolean;
+interface BridgeStatus {
+  reachable: boolean;
+  bridgeUrl: string;
+  service: string;
   status: string;
-  broker: string;
-  server: string;
-  loginMasked: string;
-  accountType: 'DEMO' | 'LIVE';
-  riskPercent: number;
-  autoTrade: boolean;
-  bridgeConfigured: boolean;
-  updatedAt: string | null;
+  database: string;
+  trading: string;
+  mt5Connected: boolean | null;
+  mt5AccountMode: string | null;
+  demoOnly: true;
+  bridgeSecretConfigured: boolean;
+  checkedAt: string;
+  error?: string;
 }
 
 interface SettingsViewProps {
@@ -41,83 +41,66 @@ interface SettingsViewProps {
   onSignIn: () => void;
   onSignOut: () => void;
   onNotify: (msg: string, tone?: 'green' | 'red') => void;
+  onOpenFundamentals?: () => void;
 }
-
-const DEFAULT_MT5: Mt5ConnectionState = {
-  configured: false,
-  connected: false,
-  status: 'NOT CONNECTED',
-  broker: 'HFM',
-  server: 'HFMarketsSA-Demo',
-  loginMasked: '',
-  accountType: 'DEMO',
-  riskPercent: 1,
-  autoTrade: false,
-  bridgeConfigured: false,
-  updatedAt: null,
-};
 
 export function SettingsView({
   prefs,
-  connectionStatus,
-  lastUpdated,
   isAuthenticated,
-  userEmail,
-  userName,
   onUpdatePrefs,
   onSavePrefsToCloud,
-  onSignIn,
-  onSignOut,
   onNotify,
+  onOpenFundamentals,
 }: SettingsViewProps) {
   const [saving, setSaving] = useState(false);
   const [savedOk, setSavedOk] = useState(false);
   const [saveErr, setSaveErr] = useState<string | null>(null);
 
-  // MT5 Broker Bridge State
-  const [mt5State, setMt5State] = useState<Mt5ConnectionState>(DEFAULT_MT5);
-  const [broker, setBroker] = useState('HFM');
-  const [server, setServer] = useState('HFMarketsSA-Demo');
-  const [login, setLogin] = useState('');
-  const [password, setPassword] = useState('');
-  const [riskPercent, setRiskPercent] = useState('1.0');
-  const [accountType, setAccountType] = useState<'DEMO' | 'LIVE'>('DEMO');
-  const [autoTradeDraft, setAutoTradeDraft] = useState(false);
-  const [mt5Busy, setMt5Busy] = useState(false);
-  const [mt5Message, setMt5Message] = useState<string | null>(null);
-  const [showAutoConfirm, setShowAutoConfirm] = useState(false);
+  // DEMO-only Cloudflare Trading Bridge Status
+  const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus | null>(null);
+  const [bridgeLoading, setBridgeLoading] = useState(false);
 
-  // Load encrypted MT5 metadata if authenticated
+  const checkBridgeStatus = useCallback(
+    async (notifyUser = false) => {
+      setBridgeLoading(true);
+      try {
+        const res = await fetch('/api/bridge/status', { cache: 'no-store' });
+        const data = (await res.json()) as BridgeStatus;
+        setBridgeStatus(data);
+        if (notifyUser) {
+          onNotify(
+            data.reachable
+              ? `Bridge online · Trading gate: ${String(data.trading || 'disabled').toUpperCase()}`
+              : 'Bridge offline or unreachable',
+            data.reachable ? 'green' : 'red'
+          );
+        }
+      } catch (err) {
+        setBridgeStatus({
+          reachable: false,
+          bridgeUrl: 'https://tshepo-trading-bridge.tshepoclipping730.workers.dev',
+          service: 'Tshepo Trading Bridge',
+          status: 'offline',
+          database: 'unknown',
+          trading: 'disabled',
+          mt5Connected: null,
+          mt5AccountMode: null,
+          demoOnly: true,
+          bridgeSecretConfigured: false,
+          checkedAt: new Date().toISOString(),
+          error: err instanceof Error ? err.message : 'Unable to reach backend bridge status',
+        });
+        if (notifyUser) onNotify('Unable to check bridge status', 'red');
+      } finally {
+        setBridgeLoading(false);
+      }
+    },
+    [onNotify]
+  );
+
   useEffect(() => {
-    if (!isAuthenticated || !auth.currentUser) {
-      setMt5State(DEFAULT_MT5);
-      return;
-    }
-    let active = true;
-    auth.currentUser
-      .getIdToken()
-      .then((token) =>
-        fetch('/api/mt5/connection', {
-          headers: { Authorization: `Bearer ${token}` },
-        })
-      )
-      .then((r) => r.json())
-      .then((d: Mt5ConnectionState) => {
-        if (!active || !d || !('status' in d)) return;
-        setMt5State(d);
-        setBroker(d.broker || 'HFM');
-        setServer(d.server || 'HFMarketsSA-Demo');
-        setAccountType(d.accountType || 'DEMO');
-        setRiskPercent(String(d.riskPercent ?? 1));
-        setAutoTradeDraft(Boolean(d.autoTrade));
-      })
-      .catch(() => {
-        // Leave default NOT CONNECTED state
-      });
-    return () => {
-      active = false;
-    };
-  }, [isAuthenticated]);
+    void checkBridgeStatus(false);
+  }, [checkBridgeStatus]);
 
   const handleSavePrefs = async () => {
     setSaving(true);
@@ -143,83 +126,6 @@ export function SettingsView({
     onUpdatePrefs({ selectedStrategies: next });
   };
 
-  const handleToggleAutoTrade = () => {
-    if (!autoTradeDraft) {
-      setShowAutoConfirm(true);
-    } else {
-      setAutoTradeDraft(false);
-    }
-  };
-
-  const handleSaveMt5 = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!isAuthenticated || !auth.currentUser) {
-      onSignIn();
-      return;
-    }
-    setMt5Busy(true);
-    setMt5Message(null);
-    try {
-      const token = await auth.currentUser.getIdToken();
-      const res = await fetch('/api/mt5/connection', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          broker,
-          server,
-          login,
-          password,
-          accountType,
-          riskPercent: Number(riskPercent),
-          autoTrade: autoTradeDraft,
-          autoTradeConfirmed: autoTradeDraft,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setMt5Message(data.error || 'Failed to save broker connection');
-        onNotify(data.error || 'Failed to save broker connection', 'red');
-        return;
-      }
-      setMt5State(data);
-      setPassword(''); // Never retain broker password in client state
-      setLogin('');
-      setMt5Message(data.message || 'Encrypted connection saved on backend.');
-      onNotify('Broker credentials encrypted on backend');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to reach secure backend';
-      setMt5Message(msg);
-      onNotify(msg, 'red');
-    } finally {
-      setMt5Busy(false);
-    }
-  };
-
-  const handleDisconnectMt5 = async () => {
-    if (!auth.currentUser) return;
-    setMt5Busy(true);
-    setMt5Message(null);
-    try {
-      const token = await auth.currentUser.getIdToken();
-      const res = await fetch('/api/mt5/connection', {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await res.json();
-      setMt5State(data);
-      setAutoTradeDraft(false);
-      setLogin('');
-      setPassword('');
-      setMt5Message('Broker connection cleared from backend vault.');
-      onNotify('Broker disconnected');
-    } finally {
-      setMt5Busy(false);
-    }
-  };
-
   return (
     <div className="space-y-5">
       {/* Header */}
@@ -235,7 +141,7 @@ export function SettingsView({
             SETTINGS
           </h1>
           <p className="text-xs font-sans" style={{ color: 'var(--text-muted)' }}>
-            Themes, button shapes, strategy engine, and encrypted MT5 bridge configuration.
+            Trading style, strategy engine, fundamentals, and DEMO-only Cloudflare bridge status.
           </p>
         </div>
 
@@ -337,255 +243,206 @@ export function SettingsView({
         </div>
       </section>
 
-      {/* F. MT5 BROKER CONNECTION */}
+      {/* FUNDAMENTALS QUICK ACCESS */}
+      {onOpenFundamentals && (
+        <button
+          type="button"
+          onClick={onOpenFundamentals}
+          className="terminal-card terminal-card-interactive w-full p-4 sm:p-5 flex items-center justify-between gap-4 text-left cursor-pointer"
+          style={{ borderColor: 'var(--border-bright)' }}
+        >
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div
+              className="w-11 h-11 rounded-xl border flex items-center justify-center shrink-0"
+              style={{
+                borderColor: 'rgba(0, 255, 85, 0.4)',
+                backgroundColor: 'rgba(0, 255, 85, 0.08)',
+                color: 'var(--accent)',
+              }}
+            >
+              <Calendar className="w-5 h-5" />
+            </div>
+            <div className="min-w-0 space-y-0.5">
+              <h2
+                className="text-xs sm:text-sm font-bold tracking-[0.14em] uppercase"
+                style={{ color: 'var(--accent)' }}
+              >
+                FUNDAMENTALS
+              </h2>
+              <p className="text-[11px] sm:text-xs font-sans truncate" style={{ color: 'var(--text-muted)' }}>
+                Live market sessions &amp; this week&apos;s economic calendar
+              </p>
+            </div>
+          </div>
+
+          <span
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border text-[10px] sm:text-[11px] font-bold tracking-wider uppercase whitespace-nowrap shrink-0"
+            style={{
+              borderColor: 'rgba(0, 255, 85, 0.45)',
+              backgroundColor: 'rgba(0, 255, 85, 0.08)',
+              color: 'var(--accent)',
+            }}
+          >
+            OPEN
+            <ChevronRight className="w-3.5 h-3.5" />
+          </span>
+        </button>
+      )}
+
+      {/* F. DEMO BRIDGE STATUS (Read-only — no broker credentials stored) */}
       <section className="terminal-card p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
           <div className="space-y-1">
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-sm font-bold tracking-[0.12em]" style={{ color: 'var(--accent)' }}>
-                MT5 BROKER CONNECTION
+                DEMO BRIDGE STATUS
               </h2>
               <span
                 className="px-2 py-0.5 rounded text-[10px] font-bold tracking-wider border"
                 style={{
-                  borderColor: accountType === 'LIVE' ? 'var(--negative)' : 'var(--accent-2)',
-                  color: accountType === 'LIVE' ? 'var(--negative)' : 'var(--accent)',
-                  backgroundColor: accountType === 'LIVE' ? 'rgba(255, 51, 79, 0.1)' : 'var(--bg)',
+                  borderColor: 'var(--accent-2)',
+                  color: 'var(--accent)',
+                  backgroundColor: 'var(--bg)',
                 }}
               >
-                HFM MT5 {accountType}
+                HEADWAY MT5 DEMO
+              </span>
+              <span
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold tracking-wider border"
+                style={{
+                  borderColor: 'rgba(0, 255, 85, 0.45)',
+                  backgroundColor: 'rgba(0, 255, 85, 0.08)',
+                  color: 'var(--accent)',
+                }}
+              >
+                <Lock className="w-2.5 h-2.5" />
+                DEMO ONLY
               </span>
             </div>
             <p className="text-xs font-sans" style={{ color: 'var(--text-muted)' }}>
-              Connect your broker so signals can be automatically executed by the TSHEPO INDICATOR bridge.
+              Live health status of the secure Cloudflare Trading Bridge used by the Scanner Execution Panel.
             </p>
           </div>
 
-          <span
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[10px] font-bold tracking-wider border whitespace-nowrap self-start"
+          <button
+            type="button"
+            onClick={() => void checkBridgeStatus(true)}
+            disabled={bridgeLoading}
+            className="app-btn-ghost inline-flex items-center gap-1.5 px-3 py-2 min-h-[38px] text-[10px] font-bold tracking-wider cursor-pointer disabled:opacity-60 self-start"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${bridgeLoading ? 'animate-spin' : ''}`} />
+            {bridgeLoading ? 'CHECKING...' : 'REFRESH STATUS'}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-3 gap-2.5">
+          {[
+            {
+              label: 'BRIDGE REACHABLE',
+              value: bridgeStatus ? (bridgeStatus.reachable ? 'ONLINE' : 'OFFLINE') : 'CHECKING',
+              tone: bridgeStatus?.reachable ? 'accent' : 'negative',
+            },
+            {
+              label: 'DATABASE',
+              value: bridgeStatus ? String(bridgeStatus.database || 'UNKNOWN').toUpperCase() : '—',
+              tone: bridgeStatus?.database === 'connected' ? 'accent' : 'muted',
+            },
+            {
+              label: 'TRADING GATE',
+              value: bridgeStatus ? String(bridgeStatus.trading || 'DISABLED').toUpperCase() : '—',
+              tone: bridgeStatus?.trading === 'enabled' ? 'accent' : 'warn',
+            },
+            {
+              label: 'MT5 TERMINAL',
+              value:
+                bridgeStatus?.mt5Connected === true
+                  ? 'CONNECTED'
+                  : bridgeStatus?.mt5Connected === false
+                    ? 'OFFLINE'
+                    : 'NOT REPORTED',
+              tone:
+                bridgeStatus?.mt5Connected === true
+                  ? 'accent'
+                  : bridgeStatus?.mt5Connected === false
+                    ? 'negative'
+                    : 'muted',
+            },
+            {
+              label: 'ACCOUNT MODE',
+              value: bridgeStatus?.mt5AccountMode || 'NOT VERIFIED',
+              tone:
+                bridgeStatus?.mt5AccountMode === 'DEMO'
+                  ? 'accent'
+                  : bridgeStatus?.mt5AccountMode
+                    ? 'negative'
+                    : 'muted',
+            },
+            {
+              label: 'BRIDGE SECRET',
+              value: bridgeStatus
+                ? bridgeStatus.bridgeSecretConfigured
+                  ? 'CONFIGURED'
+                  : 'MISSING'
+                : '—',
+              tone: bridgeStatus?.bridgeSecretConfigured ? 'accent' : 'warn',
+            },
+          ].map((item) => {
+            const color =
+              item.tone === 'accent'
+                ? 'var(--accent)'
+                : item.tone === 'negative'
+                  ? 'var(--negative)'
+                  : item.tone === 'warn'
+                    ? '#F5B942'
+                    : 'var(--text-muted)';
+            return (
+              <div
+                key={item.label}
+                className="rounded-xl border p-3 space-y-1"
+                style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
+              >
+                <div className="text-[10px] font-bold tracking-[0.1em]" style={{ color: 'var(--text-muted)' }}>
+                  {item.label}
+                </div>
+                <div className="text-xs sm:text-sm font-bold tracking-wide" style={{ color }}>
+                  {item.value}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {bridgeStatus?.error && (
+          <div
+            className="p-3 rounded-lg border text-xs font-sans"
             style={{
-              borderColor: mt5State.connected ? 'var(--accent)' : 'var(--border-bright)',
-              color: mt5State.connected ? 'var(--accent)' : 'var(--text-muted)',
-              backgroundColor: 'var(--bg)',
+              backgroundColor: 'rgba(255, 51, 79, 0.08)',
+              borderColor: 'rgba(255, 51, 79, 0.45)',
+              color: '#FF8A99',
             }}
           >
-            <Link2 className="w-3 h-3" />
-            {mt5State.status}
-          </span>
-        </div>
-
-        <form onSubmit={handleSaveMt5} className="space-y-4">
-          {/* Demo / Live Account Toggle */}
-          <div className="flex gap-2">
-            {(['DEMO', 'LIVE'] as const).map((mode) => (
-              <button
-                key={mode}
-                type="button"
-                onClick={() => setAccountType(mode)}
-                className="app-btn px-4 py-2 text-xs font-bold tracking-wider cursor-pointer"
-                style={
-                  accountType === mode
-                    ? {
-                        backgroundColor: mode === 'LIVE' ? 'var(--negative)' : 'var(--accent)',
-                        color: '#000000',
-                        border: `1px solid ${mode === 'LIVE' ? 'var(--negative)' : 'var(--accent)'}`,
-                      }
-                    : {
-                        backgroundColor: 'var(--bg)',
-                        color: 'var(--text-muted)',
-                        border: '1px solid var(--border)',
-                      }
-                }
-              >
-                {mode} ACCOUNT
-              </button>
-            ))}
+            {bridgeStatus.error}
           </div>
+        )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <label className="block space-y-1">
-              <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>Broker</span>
-              <input
-                type="text"
-                value={broker}
-                onChange={(e) => setBroker(e.target.value)}
-                placeholder="HFM"
-                className="theme-input w-full h-11 px-3 text-xs"
-              />
-            </label>
-
-            <label className="block space-y-1">
-              <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>Server</span>
-              <input
-                type="text"
-                value={server}
-                onChange={(e) => setServer(e.target.value)}
-                placeholder="HFMarketsSA-Demo"
-                className="theme-input w-full h-11 px-3 text-xs"
-              />
-            </label>
-
-            <label className="block space-y-1">
-              <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>
-                Login {mt5State.loginMasked ? `(Saved: ${mt5State.loginMasked})` : ''}
-              </span>
-              <input
-                type="text"
-                value={login}
-                onChange={(e) => setLogin(e.target.value)}
-                placeholder={mt5State.loginMasked || 'Enter MT5 login ID'}
-                className="theme-input w-full h-11 px-3 text-xs tabular-nums"
-              />
-            </label>
-
-            <label className="block space-y-1">
-              <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>Password</span>
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                autoComplete="new-password"
-                placeholder="Encrypted server-side only"
-                className="theme-input w-full h-11 px-3 text-xs"
-              />
-            </label>
-
-            <label className="block space-y-1 sm:col-span-2">
-              <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>Risk per trade (%)</span>
-              <input
-                type="number"
-                min="0.1"
-                max="10"
-                step="0.1"
-                value={riskPercent}
-                onChange={(e) => setRiskPercent(e.target.value)}
-                className="theme-input w-full h-11 px-3 text-xs tabular-nums"
-              />
-            </label>
-          </div>
-
-          {/* AUTO-TRADE Toggle */}
-          <div
-            className="p-3.5 rounded-xl border flex items-center justify-between gap-4"
-            style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
-          >
-            <div>
-              <div className="text-xs font-bold" style={{ color: 'var(--text-bright)' }}>
-                AUTO-TRADE
-              </div>
-              <p className="text-[11px] font-sans" style={{ color: 'var(--text-muted)' }}>
-                Execute every published signal automatically.
-              </p>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={autoTradeDraft}
-              onClick={handleToggleAutoTrade}
-              className="w-11 h-6 rounded-full p-0.5 transition-colors shrink-0 flex items-center cursor-pointer"
-              style={{
-                backgroundColor: autoTradeDraft ? 'var(--accent)' : 'var(--border)',
-                justifyContent: autoTradeDraft ? 'flex-end' : 'flex-start',
-              }}
-            >
-              <span
-                className="w-5 h-5 rounded-full"
-                style={{ backgroundColor: autoTradeDraft ? '#000000' : 'var(--text-muted)' }}
-              />
-            </button>
-          </div>
-
-          {mt5Message && (
-            <div
-              className="p-3 rounded-lg border text-xs font-sans flex items-start gap-2"
-              style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border-bright)', color: 'var(--text-bright)' }}
-            >
-              <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--accent)' }} />
-              <span>{mt5Message}</span>
-            </div>
-          )}
-
-          <div className="flex flex-col sm:flex-row gap-2.5">
-            <button
-              type="submit"
-              disabled={mt5Busy}
-              className="app-btn-primary flex-1 h-12 px-5 text-xs font-bold tracking-[0.1em] cursor-pointer disabled:opacity-60"
-            >
-              {mt5Busy ? 'ENCRYPTING...' : 'SAVE BROKER CONNECTION'}
-            </button>
-
-            {mt5State.configured && (
-              <button
-                type="button"
-                onClick={handleDisconnectMt5}
-                disabled={mt5Busy}
-                className="app-btn-ghost h-12 px-4 inline-flex items-center justify-center gap-2 text-xs font-bold cursor-pointer"
-                style={{ borderColor: 'var(--negative)', color: 'var(--negative)' }}
-              >
-                <Unplug className="w-4 h-4" />
-                DISCONNECT
-              </button>
-            )}
-          </div>
-
-          <p className="text-[11px] font-sans" style={{ color: 'var(--text-dim)' }}>
-            Security notice: Browser apps cannot connect directly to MetaTrader 5. Passwords are AES-256-GCM encrypted in backend memory only, never saved in Firestore, and live execution requires an authenticated external bridge (`MT5_BRIDGE_URL`).
-          </p>
-        </form>
-      </section>
-
-      {/* Auto-Trade Confirmation Modal */}
-      {showAutoConfirm && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          style={{ backgroundColor: 'rgba(0, 0, 0, 0.86)' }}
-          onClick={() => setShowAutoConfirm(false)}
+          className="p-3.5 rounded-xl border flex items-start gap-2.5 text-xs font-sans"
+          style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)', color: 'var(--text-muted)' }}
         >
-          <div
-            className="terminal-card max-w-md w-full p-5 space-y-4 accent-border-active"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <AlertTriangle className="w-5 h-5" style={{ color: 'var(--negative)' }} />
-                <h3 className="text-sm font-bold tracking-wider" style={{ color: 'var(--negative)' }}>
-                  CONFIRM AUTO-TRADE
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowAutoConfirm(false)}
-                className="app-btn w-8 h-8 flex items-center justify-center cursor-pointer"
-                style={{ border: '1px solid var(--border)', color: 'var(--text-muted)' }}
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <p className="text-xs font-sans leading-relaxed" style={{ color: 'var(--text-bright)' }}>
-              Enabling automated execution authorizes the external TSHEPO INDICATOR MT5 bridge (when connected) to place {accountType} orders at {riskPercent}% risk per trade on published BUY/SELL signals. Automated trading carries significant financial risk.
+          <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--accent)' }} />
+          <div className="space-y-1">
+            <p style={{ color: 'var(--text-bright)' }}>
+              Safety enforced: DEMO accounts only · Fixed 0.01 lot per order · Max 10 orders (0.10 total volume) · Confirmation required before every execution request.
             </p>
-            <div className="flex gap-2.5">
-              <button
-                type="button"
-                onClick={() => setShowAutoConfirm(false)}
-                className="app-btn-ghost flex-1 py-2.5 text-xs font-bold cursor-pointer"
-              >
-                CANCEL
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setAutoTradeDraft(true);
-                  setShowAutoConfirm(false);
-                }}
-                className="app-btn-primary flex-1 py-2.5 text-xs font-bold cursor-pointer"
-              >
-                I UNDERSTAND, ENABLE
-              </button>
-            </div>
+            <p className="text-[11px]" style={{ color: 'var(--text-dim)' }}>
+              No MT5 passwords, broker logins, live-trading toggles, or bridge secrets are collected in this website or stored in Firebase.
+              {bridgeStatus?.checkedAt
+                ? ` Last checked: ${new Date(bridgeStatus.checkedAt).toLocaleTimeString()}`
+                : ''}
+            </p>
           </div>
         </div>
-      )}
+      </section>
     </div>
   );
 }

@@ -88,23 +88,12 @@ export function TopHeader({
               }}
               aria-hidden="true"
             >
-              <svg
-                viewBox="0 0 24 24"
-                className="w-5 h-5"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
+              <span
+                className="text-base font-extrabold leading-none tracking-tight select-none"
                 style={{ color: 'var(--accent)' }}
               >
-                <path d="M5 17V9" />
-                <path d="M5 6V4" />
-                <path d="M12 19V7" />
-                <path d="M12 4V3" />
-                <path d="M19 15V5" />
-                <path d="M4 13l4-3 4 4 4-6 4 2" />
-              </svg>
+                T
+              </span>
             </div>
             <span
               className="text-xs sm:text-base font-bold tracking-[0.1em] sm:tracking-[0.14em] whitespace-nowrap accent-text-glow"
@@ -317,10 +306,10 @@ export function TopHeader({
               </div>
               <div className="p-3 rounded-lg border" style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}>
                 <div className="font-mono font-bold text-[11px]" style={{ color: 'var(--accent)' }}>
-                  BROKER & API PROTECTION
+                  DEMO BRIDGE PROTECTION
                 </div>
                 <p className="mt-0.5" style={{ color: 'var(--text-muted)' }}>
-                  API keys stay strictly server-side. MT5 broker passwords are encrypted with AES-256-GCM on the backend and are never saved in Firestore or sent back to the browser.
+                  DEMO ONLY. No MT5 passwords or broker login credentials are stored on this website or in Firebase. Private keys and bridge secrets stay strictly server-side, and execution commands require a verified Firebase ID token.
                 </p>
               </div>
               <div className="p-3 rounded-lg border" style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}>

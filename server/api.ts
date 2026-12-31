@@ -69,49 +69,209 @@ async function getAdminAuth() {
   return cachedAdminAuth;
 }
 
-// AES-256-GCM encryption key for MT5 broker credentials kept strictly in backend memory
-const rawMt5Key = process.env.MT5_ENCRYPTION_KEY?.trim() || '';
-const MT5_KEY =
-  rawMt5Key.length === 64 && /^[0-9a-fA-F]+$/.test(rawMt5Key)
-    ? Buffer.from(rawMt5Key, 'hex')
-    : crypto.randomBytes(32);
-const MT5_BRIDGE_URL = process.env.MT5_BRIDGE_URL?.trim() || '';
+const DEFAULT_BRIDGE_URL = 'https://tshepo-trading-bridge.tshepoclipping730.workers.dev';
+const ALLOWED_BRIDGE_HOSTS = new Set([
+  'tshepo-trading-bridge.tshepoclipping730.workers.dev',
+]);
 
-interface EncryptedSecret {
-  iv: string;
-  tag: string;
-  ciphertext: string;
+function resolveBridgeUrl(): string {
+  const candidate = (process.env.CLOUDFLARE_BRIDGE_URL?.trim() || DEFAULT_BRIDGE_URL).replace(/\/+$/, '');
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:') return DEFAULT_BRIDGE_URL;
+    if (
+      ALLOWED_BRIDGE_HOSTS.has(parsed.hostname) ||
+      parsed.hostname.endsWith('.workers.dev')
+    ) {
+      return parsed.origin;
+    }
+    return DEFAULT_BRIDGE_URL;
+  } catch {
+    return DEFAULT_BRIDGE_URL;
+  }
 }
 
-interface StoredMt5Connection {
-  broker: string;
-  server: string;
-  loginMasked: string;
-  accountType: 'DEMO' | 'LIVE';
-  riskPercent: number;
-  autoTrade: boolean;
-  encryptedCreds: EncryptedSecret;
+const CLOUDFLARE_BRIDGE_URL = resolveBridgeUrl();
+const FIXED_LOT_SIZE = 0.01;
+const MIN_TRADES = 1;
+const MAX_TRADES = 10;
+const MAX_TOTAL_VOLUME = 0.1;
+
+function getSignalMaxAgeMs(): number {
+  const raw = Number(process.env.SIGNAL_MAX_AGE_SEC);
+  const seconds = Number.isFinite(raw) && raw >= 30 && raw <= 3600 ? Math.floor(raw) : 300;
+  return seconds * 1000;
+}
+
+function getBridgeSharedSecret(): string {
+  return process.env.BRIDGE_SHARED_SECRET?.trim() || '';
+}
+
+function isUserAuthorizedForExecution(uid: string, email?: string): boolean {
+  const allowedUids = (process.env.AUTHORIZED_TRADER_UIDS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const allowedEmails = (process.env.AUTHORIZED_TRADER_EMAILS || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+
+  if (allowedUids.length === 0 && allowedEmails.length === 0) {
+    return true;
+  }
+  if (allowedUids.includes(uid)) return true;
+  if (email && allowedEmails.includes(email.toLowerCase())) return true;
+  return false;
+}
+
+type ExecutionStatusLabel =
+  | 'Waiting for execution'
+  | 'Sending command'
+  | 'Command queued'
+  | 'MT5 connected'
+  | 'MT5 received command'
+  | 'Executing demo orders'
+  | 'Partially executed'
+  | 'Successfully executed'
+  | 'Rejected'
+  | 'Expired'
+  | 'MT5 offline';
+
+interface ExecutionRecord {
+  requestId: string;
+  ownerId: string;
+  symbol: string;
+  direction: 'BUY' | 'SELL';
+  timeframe: Timeframe;
+  entryPrice: number;
+  stopLoss: number;
+  takeProfit: number;
+  tp2: number;
+  tradesCount: number;
+  lotSize: number;
+  totalVolume: number;
+  accountMode: 'DEMO';
+  status: ExecutionStatusLabel;
+  message: string;
+  executedCount: number;
+  mt5AccountMode: string | null;
+  createdAt: string;
   updatedAt: string;
+  expiresAt: number;
 }
 
-const mt5Vault = new Map<string, StoredMt5Connection>();
+const executionStore = new Map<string, ExecutionRecord>();
+const seenSignalSignatures = new Map<string, number>();
+const EXECUTION_TTL_MS = 24 * 60 * 60 * 1000;
 
-function encryptSecret(plaintext: string): EncryptedSecret {
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', MT5_KEY, iv);
-  const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return {
-    iv: iv.toString('base64'),
-    tag: tag.toString('base64'),
-    ciphertext: encrypted.toString('base64'),
-  };
+function cleanupExecutionCaches() {
+  const now = Date.now();
+  for (const [id, rec] of executionStore.entries()) {
+    if (rec.expiresAt < now) executionStore.delete(id);
+  }
+  for (const [sig, exp] of seenSignalSignatures.entries()) {
+    if (exp < now) seenSignalSignatures.delete(sig);
+  }
 }
 
-function maskLogin(login: string): string {
-  const clean = login.trim();
-  if (clean.length <= 4) return '••••';
-  return `${'•'.repeat(Math.min(6, clean.length - 4))}${clean.slice(-4)}`;
+function normalizeBridgeStatus(rawStatus: unknown): ExecutionStatusLabel {
+  const s = String(rawStatus || '').trim().toLowerCase();
+  if (s === 'queued' || s === 'command queued' || s === 'pending') return 'Command queued';
+  if (s === 'mt5 connected' || s === 'connected') return 'MT5 connected';
+  if (s === 'received' || s === 'mt5 received command') return 'MT5 received command';
+  if (s === 'executing' || s === 'executing demo orders') return 'Executing demo orders';
+  if (s === 'partial' || s === 'partially executed' || s === 'partially_executed') return 'Partially executed';
+  if (s === 'executed' || s === 'success' || s === 'completed' || s === 'successfully executed') {
+    return 'Successfully executed';
+  }
+  if (s === 'expired') return 'Expired';
+  if (s === 'offline' || s === 'mt5 offline' || s === 'mt5_offline') return 'MT5 offline';
+  return 'Rejected';
+}
+
+interface BridgeHealthSummary {
+  reachable: boolean;
+  bridgeUrl: string;
+  service: string;
+  status: string;
+  database: string;
+  trading: string;
+  mt5Connected: boolean | null;
+  mt5AccountMode: string | null;
+  demoOnly: true;
+  bridgeSecretConfigured: boolean;
+  checkedAt: string;
+  error?: string;
+}
+
+async function fetchBridgeHealth(): Promise<BridgeHealthSummary> {
+  const checkedAt = new Date().toISOString();
+  const bridgeSecretConfigured = Boolean(getBridgeSharedSecret());
+  try {
+    const res = await fetch(`${CLOUDFLARE_BRIDGE_URL}/health`, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) {
+      return {
+        reachable: false,
+        bridgeUrl: CLOUDFLARE_BRIDGE_URL,
+        service: 'Tshepo Trading Bridge',
+        status: 'offline',
+        database: 'unknown',
+        trading: 'disabled',
+        mt5Connected: null,
+        mt5AccountMode: null,
+        demoOnly: true,
+        bridgeSecretConfigured,
+        checkedAt,
+        error: `Bridge returned HTTP ${res.status}`,
+      };
+    }
+    const json = (await res.json()) as Record<string, unknown>;
+    const mt5Connected =
+      typeof json.mt5Connected === 'boolean'
+        ? json.mt5Connected
+        : typeof json.mt5_connected === 'boolean'
+          ? json.mt5_connected
+          : null;
+    const rawMode = json.mt5AccountMode ?? json.accountMode ?? json.mt5_account_mode;
+    const mt5AccountMode = typeof rawMode === 'string' && rawMode.trim() ? rawMode.trim().toUpperCase() : null;
+
+    return {
+      reachable: true,
+      bridgeUrl: CLOUDFLARE_BRIDGE_URL,
+      service: String(json.service || 'Tshepo Trading Bridge'),
+      status: String(json.status || 'online'),
+      database: String(json.database || 'unknown'),
+      trading: String(json.trading || 'disabled').toLowerCase(),
+      mt5Connected,
+      mt5AccountMode,
+      demoOnly: true,
+      bridgeSecretConfigured,
+      checkedAt,
+    };
+  } catch (err) {
+    return {
+      reachable: false,
+      bridgeUrl: CLOUDFLARE_BRIDGE_URL,
+      service: 'Tshepo Trading Bridge',
+      status: 'offline',
+      database: 'unknown',
+      trading: 'disabled',
+      mt5Connected: null,
+      mt5AccountMode: null,
+      demoOnly: true,
+      bridgeSecretConfigured,
+      checkedAt,
+      error: err instanceof Error ? err.message : 'Bridge unreachable',
+    };
+  }
+}
+
+function generateRequestId(): string {
+  return `req_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
 }
 
 interface AuthedRequest extends Request {
@@ -679,152 +839,548 @@ apiRouter.get('/health', (_req: Request, res: Response) => {
       : 'Yahoo Finance + Coinbase Exchange (Live Public Feed)',
     twelveDataConfigured: Boolean(TWELVE_DATA_API_KEY),
     geminiConfigured: Boolean(getGeminiApiKey()),
-    mt5BridgeConfigured: Boolean(MT5_BRIDGE_URL),
+    mt5BridgeConfigured: Boolean(CLOUDFLARE_BRIDGE_URL),
+    bridgeSecretConfigured: Boolean(getBridgeSharedSecret()),
+    demoOnly: true,
     encryptionActive: true,
     serverTime: new Date().toISOString(),
   });
 });
 
-// ---- Authenticated Encrypted MT5 Bridge Routes ----
-apiRouter.get('/mt5/connection', requireFirebaseAuth, (req: AuthedRequest, res: Response) => {
+// ---- Cloudflare Trading Bridge Status (Read-only, DEMO only) ----
+apiRouter.get('/bridge/status', async (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const status = await fetchBridgeHealth();
+  res.status(status.reachable ? 200 : 503).json(status);
+});
+
+// ---- Authenticated DEMO-only Execution Submission ----
+apiRouter.post('/execution/submit', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
+  cleanupExecutionCaches();
   const uid = req.userId!;
-  const record = mt5Vault.get(uid);
-  if (!record) {
-    res.json({
-      configured: false,
-      connected: false,
-      status: 'NOT CONNECTED',
-      broker: 'HFM',
-      server: 'HFMarketsSA-Demo',
-      loginMasked: '',
-      accountType: 'DEMO',
-      riskPercent: 1,
-      autoTrade: false,
-      bridgeConfigured: Boolean(MT5_BRIDGE_URL),
-      updatedAt: null,
+  const email = req.userEmail;
+
+  if (!isUserAuthorizedForExecution(uid, email)) {
+    res.status(403).json({
+      status: 'Rejected' as ExecutionStatusLabel,
+      error: 'Your account is not authorized to submit demo execution commands.',
     });
     return;
   }
-  res.json({
-    configured: true,
-    connected: false,
-    status: MT5_BRIDGE_URL ? 'BRIDGE STANDBY' : 'NOT CONNECTED',
-    broker: record.broker,
-    server: record.server,
-    loginMasked: record.loginMasked,
-    accountType: record.accountType,
-    riskPercent: record.riskPercent,
-    autoTrade: record.autoTrade,
-    bridgeConfigured: Boolean(MT5_BRIDGE_URL),
-    updatedAt: record.updatedAt,
-  });
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  // Extract and validate request ID
+  const rawReqId = typeof req.body?.requestId === 'string' ? req.body.requestId.trim() : '';
+  const requestId = /^[a-zA-Z0-9_-]{8,80}$/.test(rawReqId) ? rawReqId : generateRequestId();
+
+  if (executionStore.has(requestId)) {
+    res.status(409).json({
+      requestId,
+      status: 'Rejected' as ExecutionStatusLabel,
+      error: 'Duplicate execution request blocked. Generate a new request to proceed.',
+    });
+    return;
+  }
+
+  // Strict DEMO-only and confirmation enforcement
+  const accountMode = String(req.body?.accountMode || '').toUpperCase().trim();
+  if (accountMode !== 'DEMO') {
+    res.status(400).json({
+      requestId,
+      status: 'Rejected' as ExecutionStatusLabel,
+      error: 'DEMO ONLY: Live account execution is strictly disabled.',
+    });
+    return;
+  }
+  if (req.body?.confirmed !== true) {
+    res.status(400).json({
+      requestId,
+      status: 'Rejected' as ExecutionStatusLabel,
+      error: 'Explicit user confirmation is required before sending an execution command.',
+    });
+    return;
+  }
+
+  // Validate symbol, direction, timeframe
+  const symbol = String(req.body?.symbol || '').toUpperCase().trim();
+  if (!INSTRUMENT_MAP[symbol]) {
+    res.status(400).json({
+      requestId,
+      status: 'Rejected' as ExecutionStatusLabel,
+      error: `Unsupported or invalid trading symbol: ${symbol || 'missing'}.`,
+    });
+    return;
+  }
+  const direction = String(req.body?.direction || '').toUpperCase().trim();
+  if (direction !== 'BUY' && direction !== 'SELL') {
+    res.status(400).json({
+      requestId,
+      status: 'Rejected' as ExecutionStatusLabel,
+      error: 'Only valid BUY or SELL scanner signals may be executed.',
+    });
+    return;
+  }
+  const timeframe = String(req.body?.timeframe || '').toUpperCase().trim() as Timeframe;
+  if (!TIMEFRAMES.includes(timeframe)) {
+    res.status(400).json({
+      requestId,
+      status: 'Rejected' as ExecutionStatusLabel,
+      error: `Unsupported signal timeframe: ${timeframe || 'missing'}.`,
+    });
+    return;
+  }
+
+  // Validate trade quantity (1..10) and fixed lot size (0.01)
+  const tradesRaw = Number(req.body?.tradesCount);
+  if (!Number.isInteger(tradesRaw) || tradesRaw < MIN_TRADES || tradesRaw > MAX_TRADES) {
+    res.status(400).json({
+      requestId,
+      status: 'Rejected' as ExecutionStatusLabel,
+      error: `Number of trades must be an integer between ${MIN_TRADES} and ${MAX_TRADES}.`,
+    });
+    return;
+  }
+  const lotRaw = Number(req.body?.lotSize);
+  if (!Number.isFinite(lotRaw) || Math.abs(lotRaw - FIXED_LOT_SIZE) > 1e-6) {
+    res.status(400).json({
+      requestId,
+      status: 'Rejected' as ExecutionStatusLabel,
+      error: `Lot size per trade is strictly fixed at ${FIXED_LOT_SIZE.toFixed(2)} lots.`,
+    });
+    return;
+  }
+  const totalVolume = Number((tradesRaw * FIXED_LOT_SIZE).toFixed(2));
+  if (totalVolume > MAX_TOTAL_VOLUME + 1e-6) {
+    res.status(400).json({
+      requestId,
+      status: 'Rejected' as ExecutionStatusLabel,
+      error: `Maximum total requested volume is ${MAX_TOTAL_VOLUME.toFixed(2)} lots.`,
+    });
+    return;
+  }
+
+  // Validate prices & directional geometry
+  const entryPrice = Number(req.body?.entryPrice);
+  const stopLoss = Number(req.body?.stopLoss);
+  const takeProfit = Number(req.body?.takeProfit ?? req.body?.tp1);
+  const tp2Raw = Number(req.body?.tp2 ?? 0);
+  const tp2 = Number.isFinite(tp2Raw) && tp2Raw > 0 ? tp2Raw : 0;
+
+  if (!isFiniteNum(entryPrice) || !isFiniteNum(stopLoss) || !isFiniteNum(takeProfit) || entryPrice <= 0 || stopLoss <= 0 || takeProfit <= 0) {
+    res.status(400).json({
+      requestId,
+      status: 'Rejected' as ExecutionStatusLabel,
+      error: 'Entry, Stop Loss, and Take Profit must all be valid positive prices.',
+    });
+    return;
+  }
+  if (direction === 'BUY' && !(stopLoss < entryPrice && takeProfit > entryPrice)) {
+    res.status(400).json({
+      requestId,
+      status: 'Rejected' as ExecutionStatusLabel,
+      error: 'Invalid BUY levels: Stop Loss must be below Entry and Take Profit must be above Entry.',
+    });
+    return;
+  }
+  if (direction === 'SELL' && !(stopLoss > entryPrice && takeProfit < entryPrice)) {
+    res.status(400).json({
+      requestId,
+      status: 'Rejected' as ExecutionStatusLabel,
+      error: 'Invalid SELL levels: Stop Loss must be above Entry and Take Profit must be below Entry.',
+    });
+    return;
+  }
+
+  // Validate signal freshness (reject expired signals)
+  const analyzedAtRaw = String(req.body?.analyzedAt || '').trim();
+  const analyzedAtMs = analyzedAtRaw ? Date.parse(analyzedAtRaw) : NaN;
+  const maxAgeMs = getSignalMaxAgeMs();
+  if (!Number.isFinite(analyzedAtMs)) {
+    res.status(400).json({
+      requestId,
+      status: 'Rejected' as ExecutionStatusLabel,
+      error: 'Signal timestamp is missing or invalid.',
+    });
+    return;
+  }
+  if (nowMs - analyzedAtMs > maxAgeMs) {
+    res.status(409).json({
+      requestId,
+      status: 'Expired' as ExecutionStatusLabel,
+      error: `Signal has expired (older than ${Math.round(maxAgeMs / 60000)} minutes). Run a fresh scan before executing.`,
+      updatedAt: nowIso,
+    });
+    return;
+  }
+  if (analyzedAtMs - nowMs > 60_000) {
+    res.status(400).json({
+      requestId,
+      status: 'Rejected' as ExecutionStatusLabel,
+      error: 'Signal timestamp is invalid.',
+    });
+    return;
+  }
+
+  // Prevent duplicate execution of the exact same scanner signal
+  const signalSignature = `${uid}:${symbol}:${direction}:${timeframe}:${analyzedAtRaw}`;
+  if (seenSignalSignatures.has(signalSignature)) {
+    res.status(409).json({
+      requestId,
+      status: 'Rejected' as ExecutionStatusLabel,
+      error: 'This scanner signal was already submitted. Run a new scan before executing again.',
+    });
+    return;
+  }
+
+  // Check real Cloudflare Worker health before sending
+  const health = await fetchBridgeHealth();
+  if (!health.reachable) {
+    const rec: ExecutionRecord = {
+      requestId,
+      ownerId: uid,
+      symbol,
+      direction,
+      timeframe,
+      entryPrice,
+      stopLoss,
+      takeProfit,
+      tp2,
+      tradesCount: tradesRaw,
+      lotSize: FIXED_LOT_SIZE,
+      totalVolume,
+      accountMode: 'DEMO',
+      status: 'MT5 offline',
+      message: 'Cloudflare Trading Bridge is unreachable right now. No command was sent.',
+      executedCount: 0,
+      mt5AccountMode: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      expiresAt: nowMs + EXECUTION_TTL_MS,
+    };
+    executionStore.set(requestId, rec);
+    res.status(503).json(rec);
+    return;
+  }
+
+  if (health.mt5AccountMode && health.mt5AccountMode !== 'DEMO') {
+    const rec: ExecutionRecord = {
+      requestId,
+      ownerId: uid,
+      symbol,
+      direction,
+      timeframe,
+      entryPrice,
+      stopLoss,
+      takeProfit,
+      tp2,
+      tradesCount: tradesRaw,
+      lotSize: FIXED_LOT_SIZE,
+      totalVolume,
+      accountMode: 'DEMO',
+      status: 'Rejected',
+      message: `Connected MT5 account is not verified as DEMO (${health.mt5AccountMode}). Command rejected.`,
+      executedCount: 0,
+      mt5AccountMode: health.mt5AccountMode,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      expiresAt: nowMs + EXECUTION_TTL_MS,
+    };
+    executionStore.set(requestId, rec);
+    res.status(403).json(rec);
+    return;
+  }
+
+  if (health.trading === 'disabled') {
+    const rec: ExecutionRecord = {
+      requestId,
+      ownerId: uid,
+      symbol,
+      direction,
+      timeframe,
+      entryPrice,
+      stopLoss,
+      takeProfit,
+      tp2,
+      tradesCount: tradesRaw,
+      lotSize: FIXED_LOT_SIZE,
+      totalVolume,
+      accountMode: 'DEMO',
+      status: 'Rejected',
+      message: 'Cloudflare Worker currently reports trading: "disabled". Enable demo execution endpoints on the Worker and connect your Headway MT5 Demo PC agent before sending live demo commands.',
+      executedCount: 0,
+      mt5AccountMode: health.mt5AccountMode,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      expiresAt: nowMs + EXECUTION_TTL_MS,
+    };
+    executionStore.set(requestId, rec);
+    res.status(409).json(rec);
+    return;
+  }
+
+  if (health.mt5Connected === false) {
+    const rec: ExecutionRecord = {
+      requestId,
+      ownerId: uid,
+      symbol,
+      direction,
+      timeframe,
+      entryPrice,
+      stopLoss,
+      takeProfit,
+      tp2,
+      tradesCount: tradesRaw,
+      lotSize: FIXED_LOT_SIZE,
+      totalVolume,
+      accountMode: 'DEMO',
+      status: 'MT5 offline',
+      message: 'Headway MT5 demo terminal on your Windows PC is offline. Command rejected.',
+      executedCount: 0,
+      mt5AccountMode: health.mt5AccountMode,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      expiresAt: nowMs + EXECUTION_TTL_MS,
+    };
+    executionStore.set(requestId, rec);
+    res.status(503).json(rec);
+    return;
+  }
+
+  const sharedSecret = getBridgeSharedSecret();
+  if (!sharedSecret) {
+    res.status(503).json({
+      requestId,
+      status: 'Rejected' as ExecutionStatusLabel,
+      error: 'BRIDGE_SHARED_SECRET is not configured on the backend server. Add BRIDGE_SHARED_SECRET to your hosting environment variables.',
+    });
+    return;
+  }
+
+  // Forward strictly validated DEMO command to Cloudflare Worker
+  try {
+    const workerPayload = {
+      requestId,
+      userId: uid,
+      userEmail: email || null,
+      accountMode: 'DEMO',
+      symbol,
+      direction,
+      timeframe,
+      entryPrice,
+      stopLoss,
+      takeProfit,
+      tp2: tp2 > 0 ? tp2 : undefined,
+      tradesCount: tradesRaw,
+      lotSize: FIXED_LOT_SIZE,
+      totalVolume,
+      analyzedAt: analyzedAtRaw,
+      submittedAt: nowIso,
+    };
+
+    const workerRes = await fetch(`${CLOUDFLARE_BRIDGE_URL}/api/execute`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'X-Bridge-Secret': sharedSecret,
+        'X-Request-Id': requestId,
+        'X-User-Uid': uid,
+      },
+      body: JSON.stringify(workerPayload),
+      signal: AbortSignal.timeout(7000),
+    });
+
+    const contentType = workerRes.headers.get('content-type') || '';
+    const workerJson = contentType.includes('application/json')
+      ? ((await workerRes.json()) as Record<string, unknown>)
+      : {};
+
+    if (!workerRes.ok) {
+      const errStatus = workerRes.status === 503 ? 'MT5 offline' : 'Rejected';
+      const errMsg =
+        typeof workerJson.error === 'string'
+          ? workerJson.error
+          : typeof workerJson.message === 'string'
+            ? workerJson.message
+            : `Cloudflare Worker rejected command (HTTP ${workerRes.status}).`;
+      const rec: ExecutionRecord = {
+        requestId,
+        ownerId: uid,
+        symbol,
+        direction,
+        timeframe,
+        entryPrice,
+        stopLoss,
+        takeProfit,
+        tp2,
+        tradesCount: tradesRaw,
+        lotSize: FIXED_LOT_SIZE,
+        totalVolume,
+        accountMode: 'DEMO',
+        status: errStatus,
+        message: errMsg,
+        executedCount: Number(workerJson.executedCount || 0),
+        mt5AccountMode:
+          typeof workerJson.mt5AccountMode === 'string' ? workerJson.mt5AccountMode.toUpperCase() : health.mt5AccountMode,
+        createdAt: nowIso,
+        updatedAt: new Date().toISOString(),
+        expiresAt: nowMs + EXECUTION_TTL_MS,
+      };
+      executionStore.set(requestId, rec);
+      res.status(workerRes.status >= 400 && workerRes.status < 600 ? workerRes.status : 502).json(rec);
+      return;
+    }
+
+    const mappedStatus = normalizeBridgeStatus(workerJson.status);
+    const rec: ExecutionRecord = {
+      requestId: typeof workerJson.requestId === 'string' ? workerJson.requestId : requestId,
+      ownerId: uid,
+      symbol,
+      direction,
+      timeframe,
+      entryPrice,
+      stopLoss,
+      takeProfit,
+      tp2,
+      tradesCount: tradesRaw,
+      lotSize: FIXED_LOT_SIZE,
+      totalVolume,
+      accountMode: 'DEMO',
+      status: mappedStatus,
+      message:
+        typeof workerJson.message === 'string'
+          ? workerJson.message
+          : `Cloudflare bridge responded with status: ${mappedStatus}.`,
+      executedCount: Number(workerJson.executedCount || 0),
+      mt5AccountMode:
+        typeof workerJson.mt5AccountMode === 'string' ? workerJson.mt5AccountMode.toUpperCase() : health.mt5AccountMode,
+      createdAt: nowIso,
+      updatedAt: typeof workerJson.updatedAt === 'string' ? workerJson.updatedAt : new Date().toISOString(),
+      expiresAt: nowMs + EXECUTION_TTL_MS,
+    };
+
+    seenSignalSignatures.set(signalSignature, nowMs + maxAgeMs);
+    executionStore.set(rec.requestId, rec);
+    res.status(202).json(rec);
+  } catch (err) {
+    res.status(502).json({
+      requestId,
+      status: 'MT5 offline' as ExecutionStatusLabel,
+      error: err instanceof Error ? err.message : 'Failed to communicate with Cloudflare Trading Bridge.',
+    });
+  }
 });
 
-apiRouter.post('/mt5/connection', requireFirebaseAuth, (req: AuthedRequest, res: Response) => {
+// ---- Authenticated Execution Status Polling ----
+apiRouter.get('/execution/status/:requestId', requireFirebaseAuth, async (req: AuthedRequest, res: Response) => {
+  cleanupExecutionCaches();
   const uid = req.userId!;
-  const broker = String(req.body?.broker || '').trim().slice(0, 64);
-  const server = String(req.body?.server || '').trim().slice(0, 96);
-  const login = String(req.body?.login || '').trim().slice(0, 48);
-  const password = String(req.body?.password || '');
-  const accountType = req.body?.accountType === 'LIVE' ? 'LIVE' : 'DEMO';
-  const riskRaw = Number(req.body?.riskPercent);
-  const riskPercent = Number.isFinite(riskRaw) ? Math.max(0.1, Math.min(10, Number(riskRaw.toFixed(2)))) : 1;
-  const autoTrade = Boolean(req.body?.autoTrade);
-  const autoTradeConfirmed = Boolean(req.body?.autoTradeConfirmed);
-
-  if (!broker || !server || !login) {
-    res.status(400).json({ error: 'Broker, Server, and Login are required.' });
-    return;
-  }
-  const existing = mt5Vault.get(uid);
-  if (!password && !existing) {
-    res.status(400).json({ error: 'Broker password is required for initial connection.' });
-    return;
-  }
-  if (autoTrade && !autoTradeConfirmed) {
-    res.status(400).json({ error: 'Explicit confirmation is required before enabling auto-trade.' });
+  const requestId = String(req.params.requestId || '').trim();
+  if (!/^[a-zA-Z0-9_-]{8,80}$/.test(requestId)) {
+    res.status(400).json({ error: 'Invalid execution request ID.' });
     return;
   }
 
-  const encryptedCreds = password
-    ? encryptSecret(JSON.stringify({ login, password, server, broker }))
-    : existing!.encryptedCreds;
+  const localRecord = executionStore.get(requestId);
+  if (localRecord && localRecord.ownerId !== uid) {
+    res.status(403).json({ error: 'You are not authorized to view this execution request.' });
+    return;
+  }
 
-  const updated: StoredMt5Connection = {
-    broker,
-    server,
-    loginMasked: maskLogin(login),
-    accountType,
-    riskPercent,
-    autoTrade: MT5_BRIDGE_URL ? autoTrade : false,
-    encryptedCreds,
-    updatedAt: new Date().toISOString(),
-  };
+  const sharedSecret = getBridgeSharedSecret();
+  if (sharedSecret) {
+    try {
+      const workerRes = await fetch(
+        `${CLOUDFLARE_BRIDGE_URL}/api/status/${encodeURIComponent(requestId)}`,
+        {
+          headers: {
+            Accept: 'application/json',
+            'X-Bridge-Secret': sharedSecret,
+            'X-User-Uid': uid,
+          },
+          signal: AbortSignal.timeout(5000),
+        }
+      );
+      if (workerRes.ok) {
+        const json = (await workerRes.json()) as Record<string, unknown>;
+        const mappedStatus = normalizeBridgeStatus(json.status);
+        const updatedAt = typeof json.updatedAt === 'string' ? json.updatedAt : new Date().toISOString();
+        const message =
+          typeof json.message === 'string'
+            ? json.message
+            : `Bridge status: ${mappedStatus}.`;
+        const executedCount = Number(json.executedCount || 0);
 
-  mt5Vault.set(uid, updated);
+        if (localRecord) {
+          localRecord.status = mappedStatus;
+          localRecord.message = message;
+          localRecord.executedCount = executedCount;
+          localRecord.updatedAt = updatedAt;
+          res.json(localRecord);
+          return;
+        }
+        res.json({
+          requestId,
+          status: mappedStatus,
+          message,
+          executedCount,
+          updatedAt,
+        });
+        return;
+      }
+    } catch {
+      // Fall back to last confirmed backend record below
+    }
+  }
 
-  res.json({
-    configured: true,
-    connected: false,
-    status: MT5_BRIDGE_URL ? 'BRIDGE STANDBY' : 'NOT CONNECTED',
-    broker: updated.broker,
-    server: updated.server,
-    loginMasked: updated.loginMasked,
-    accountType: updated.accountType,
-    riskPercent: updated.riskPercent,
-    autoTrade: updated.autoTrade,
-    bridgeConfigured: Boolean(MT5_BRIDGE_URL),
-    updatedAt: updated.updatedAt,
-    message: MT5_BRIDGE_URL
-      ? 'Credentials encrypted and stored for the external MT5 bridge.'
-      : 'Credentials encrypted in backend vault. Connect an external authenticated MT5 bridge (MT5_BRIDGE_URL) to enable live order execution.',
-  });
+  if (localRecord) {
+    res.json(localRecord);
+    return;
+  }
+
+  res.status(404).json({ error: 'Execution request not found.' });
 });
 
-apiRouter.patch('/mt5/connection', requireFirebaseAuth, (req: AuthedRequest, res: Response) => {
-  const uid = req.userId!;
-  const existing = mt5Vault.get(uid);
-  if (!existing) {
-    res.status(404).json({ error: 'No broker connection saved yet.' });
-    return;
-  }
-  const nextAuto = Boolean(req.body?.autoTrade);
-  if (nextAuto && !req.body?.autoTradeConfirmed) {
-    res.status(400).json({ error: 'Explicit confirmation required to enable auto-trade.' });
-    return;
-  }
-  existing.autoTrade = MT5_BRIDGE_URL ? nextAuto : false;
-  existing.updatedAt = new Date().toISOString();
+// ---- Legacy /mt5/connection Endpoints (DEMO-only safety: broker passwords disabled) ----
+apiRouter.get('/mt5/connection', requireFirebaseAuth, async (_req: AuthedRequest, res: Response) => {
+  const health = await fetchBridgeHealth();
   res.json({
-    configured: true,
-    connected: false,
-    status: MT5_BRIDGE_URL ? 'BRIDGE STANDBY' : 'NOT CONNECTED',
-    broker: existing.broker,
-    server: existing.server,
-    loginMasked: existing.loginMasked,
-    accountType: existing.accountType,
-    riskPercent: existing.riskPercent,
-    autoTrade: existing.autoTrade,
-    bridgeConfigured: Boolean(MT5_BRIDGE_URL),
-    updatedAt: existing.updatedAt,
-  });
-});
-
-apiRouter.delete('/mt5/connection', requireFirebaseAuth, (req: AuthedRequest, res: Response) => {
-  mt5Vault.delete(req.userId!);
-  res.json({
-    configured: false,
-    connected: false,
-    status: 'NOT CONNECTED',
-    broker: 'HFM',
-    server: 'HFMarketsSA-Demo',
+    configured: health.reachable,
+    connected: Boolean(health.mt5Connected),
+    status: !health.reachable
+      ? 'MT5 OFFLINE'
+      : health.trading === 'disabled'
+        ? 'TRADING DISABLED'
+        : health.mt5Connected
+          ? 'MT5 CONNECTED'
+          : 'BRIDGE ONLINE',
+    broker: 'HEADWAY',
+    server: 'DEMO ONLY (via Cloudflare Bridge)',
     loginMasked: '',
     accountType: 'DEMO',
-    riskPercent: 1,
+    riskPercent: 0,
     autoTrade: false,
-    bridgeConfigured: Boolean(MT5_BRIDGE_URL),
-    updatedAt: null,
+    bridgeConfigured: true,
+    updatedAt: health.checkedAt,
   });
+});
+
+apiRouter.post('/mt5/connection', requireFirebaseAuth, (_req: AuthedRequest, res: Response) => {
+  res.status(410).json({
+    error: 'DEMO ONLY: Broker login credentials and MT5 passwords are not accepted or stored on the website.',
+  });
+});
+
+apiRouter.patch('/mt5/connection', requireFirebaseAuth, (_req: AuthedRequest, res: Response) => {
+  res.status(410).json({
+    error: 'DEMO ONLY: Auto-trade and live broker settings are disabled.',
+  });
+});
+
+apiRouter.delete('/mt5/connection', requireFirebaseAuth, (_req: AuthedRequest, res: Response) => {
+  res.json({ ok: true, message: 'No broker credentials are stored.' });
 });
 
 apiRouter.get('/quotes', async (_req: Request, res: Response) => {
@@ -856,6 +1412,90 @@ apiRouter.get('/quotes', async (_req: Request, res: Response) => {
       quotes: [],
       connectionStatus: 'DISCONNECTED',
       error: err instanceof Error ? err.message : 'DATA UNAVAILABLE',
+    });
+  }
+});
+
+interface CalendarEventItem {
+  id: string;
+  title: string;
+  country: string;
+  date: string;
+  impact: 'High' | 'Medium' | 'Low' | 'Holiday';
+  forecast: string;
+  previous: string;
+}
+
+const calendarCache: { entry: CacheEntry<CalendarEventItem[]> | null } = { entry: null };
+const CALENDAR_TTL_MS = 5 * 60_000;
+
+apiRouter.get('/calendar', async (_req: Request, res: Response) => {
+  try {
+    res.setHeader('Cache-Control', 'public, s-maxage=300, stale-while-revalidate=600');
+    if (calendarCache.entry && calendarCache.entry.expiresAt > Date.now()) {
+      res.json({
+        events: calendarCache.entry.data,
+        source: 'ForexFactory Weekly Feed',
+        updatedAt: new Date().toISOString(),
+        cached: true,
+      });
+      return;
+    }
+
+    const upstream = await fetch('https://nfs.faireconomy.media/ff_calendar_thisweek.json', {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; TshepoIndicator/1.0)',
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(5000),
+    });
+
+    if (!upstream.ok) {
+      throw new Error(`Calendar feed HTTP ${upstream.status}`);
+    }
+
+    const raw = await upstream.json();
+    if (!Array.isArray(raw)) {
+      throw new Error('Invalid economic calendar format');
+    }
+
+    const events: CalendarEventItem[] = raw
+      .map((item: Record<string, unknown>, idx: number): CalendarEventItem | null => {
+        const title = String(item.title || '').trim();
+        const country = String(item.country || '').trim().toUpperCase().slice(0, 6);
+        const date = String(item.date || '').trim();
+        if (!title || !country || !date || Number.isNaN(Date.parse(date))) return null;
+        const rawImpact = String(item.impact || 'Low').trim();
+        const impact: CalendarEventItem['impact'] =
+          rawImpact === 'High' || rawImpact === 'Medium' || rawImpact === 'Holiday'
+            ? rawImpact
+            : 'Low';
+        return {
+          id: `${country}_${date}_${idx}`,
+          title: title.slice(0, 140),
+          country,
+          date,
+          impact,
+          forecast: String(item.forecast || '').trim().slice(0, 32),
+          previous: String(item.previous || '').trim().slice(0, 32),
+        };
+      })
+      .filter((e: CalendarEventItem | null): e is CalendarEventItem => e !== null)
+      .sort((a, b) => Date.parse(a.date) - Date.parse(b.date));
+
+    calendarCache.entry = { data: events, expiresAt: Date.now() + CALENDAR_TTL_MS };
+
+    res.json({
+      events,
+      source: 'ForexFactory Weekly Feed',
+      updatedAt: new Date().toISOString(),
+      cached: false,
+    });
+  } catch (err) {
+    res.status(502).json({
+      events: [],
+      source: 'Disconnected',
+      error: err instanceof Error ? err.message : 'Unable to load economic calendar',
     });
   }
 });
