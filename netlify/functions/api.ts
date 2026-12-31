@@ -1,4 +1,13 @@
+import express from 'express';
 import serverless from 'serverless-http';
-import { apiApp } from '../../server/api.ts';
+import { apiRouter } from '../../server/api.ts';
 
-export const handler = serverless(apiApp);
+const netlifyApp = express();
+netlifyApp.use(express.json({ limit: '64kb' }));
+
+// Support every path format Netlify Functions may pass on /api/* redirects
+netlifyApp.use('/api', apiRouter);
+netlifyApp.use('/.netlify/functions/api', apiRouter);
+netlifyApp.use('/', apiRouter);
+
+export const handler = serverless(netlifyApp);

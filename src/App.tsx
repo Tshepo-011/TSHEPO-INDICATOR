@@ -17,11 +17,12 @@ import {
   type SavedSignal,
   type TerminalPreferences,
 } from './lib/firestoreService.ts';
-import type {
-  QuoteData,
-  SignalStatus,
-  Timeframe,
-  TradeAnalysisResult,
+import {
+  INSTRUMENTS,
+  type QuoteData,
+  type SignalStatus,
+  type Timeframe,
+  type TradeAnalysisResult,
 } from './shared/markets.ts';
 import { applyThemeAndShape } from './shared/themes.ts';
 import { TopHeader } from './components/TopHeader.tsx';
@@ -49,6 +50,28 @@ function readCachedPrefs(): TerminalPreferences {
   }
 }
 
+function buildInitialQuotes(): QuoteData[] {
+  const nowIso = new Date().toISOString();
+  return INSTRUMENTS.map((inst) => ({
+    symbol: inst.symbol,
+    name: inst.name,
+    category: inst.category,
+    decimals: inst.decimals,
+    price: null,
+    bid: null,
+    ask: null,
+    previousClose: null,
+    change: null,
+    changePercent: null,
+    high24h: null,
+    low24h: null,
+    volume: null,
+    source: 'Syncing...',
+    status: 'DATA UNAVAILABLE',
+    updatedAt: nowIso,
+  }));
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('QUOTES');
   const [prefs, setPrefs] = useState<TerminalPreferences>(readCachedPrefs);
@@ -57,7 +80,7 @@ export default function App() {
     () => readCachedPrefs().defaultTimeframe
   );
 
-  const [quotes, setQuotes] = useState<QuoteData[]>([]);
+  const [quotes, setQuotes] = useState<QuoteData[]>(buildInitialQuotes);
   const [quotesLoading, setQuotesLoading] = useState<boolean>(true);
   const [connectionStatus, setConnectionStatus] = useState<
     'CONNECTED' | 'DISCONNECTED' | 'CONNECTING'
@@ -130,8 +153,13 @@ export default function App() {
     setQuotesLoading(true);
     try {
       const res = await fetch('/api/quotes');
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        setConnectionStatus('DISCONNECTED');
+        return;
+      }
       const data = await res.json();
-      if (!res.ok || !Array.isArray(data.quotes)) {
+      if (!Array.isArray(data.quotes) || data.quotes.length === 0) {
         setConnectionStatus('DISCONNECTED');
         return;
       }

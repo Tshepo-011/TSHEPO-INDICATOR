@@ -160,23 +160,27 @@ export function QuotesView({
         })}
       </div>
 
-      {/* Pair Rows List */}
-      {loading && quotes.length === 0 ? (
-        <div className="flex flex-col gap-2">
-          {Array.from({ length: 9 }).map((_, idx) => (
-            <div
-              key={idx}
-              className="terminal-card px-4 py-3 h-[58px] animate-pulse flex items-center justify-between gap-3"
-            >
-              <div className="space-y-1.5">
-                <div className="h-3.5 w-20 rounded" style={{ backgroundColor: 'var(--border)' }} />
-                <div className="h-2.5 w-36 rounded" style={{ backgroundColor: 'var(--card-hover)' }} />
-              </div>
-              <div className="h-4 w-20 rounded" style={{ backgroundColor: 'var(--border)' }} />
-            </div>
-          ))}
+      {/* Compact Feed Notice when disconnected (pairs stay visible & clickable) */}
+      {connectionStatus === 'DISCONNECTED' && !loading && (
+        <div
+          className="terminal-card px-3.5 py-2.5 flex items-center justify-between gap-3"
+          style={{ borderColor: 'rgba(255, 51, 79, 0.35)' }}
+        >
+          <p className="text-[11px] sm:text-xs font-sans" style={{ color: 'var(--text-muted)' }}>
+            Live prices unavailable right now. Tap any pair to open its TradingView chart.
+          </p>
+          <button
+            type="button"
+            onClick={onRefresh}
+            className="app-btn-ghost px-3 py-1.5 text-[10px] font-bold tracking-wider whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            RETRY
+          </button>
         </div>
-      ) : filteredQuotes.length === 0 ? (
+      )}
+
+      {/* Pair Rows List */}
+      {filteredQuotes.length === 0 ? (
         <div className="terminal-card p-8 text-center space-y-3">
           <p className="text-sm font-semibold" style={{ color: 'var(--text-bright)' }}>
             No instruments match &ldquo;{search}&rdquo;
@@ -195,7 +199,8 @@ export function QuotesView({
       ) : (
         <div className="flex flex-col gap-2">
           {filteredQuotes.map((item) => {
-            const isUnavailable = item.status === 'DATA UNAVAILABLE' || item.price === null;
+            const isSyncing = item.price === null && (loading || connectionStatus === 'CONNECTING');
+            const isUnavailable = !isSyncing && (item.status === 'DATA UNAVAILABLE' || item.price === null);
             const isPositive = (item.changePercent ?? 0) > 0;
             const isNegative = (item.changePercent ?? 0) < 0;
 
@@ -237,42 +242,61 @@ export function QuotesView({
                 </div>
 
                 <div className="text-right shrink-0 min-w-[76px]">
-                  {isUnavailable ? (
-                    <div
-                      className="inline-flex items-center justify-end gap-1 text-[11px] font-bold"
-                      style={{ color: 'var(--negative)' }}
-                    >
-                      <AlertTriangle className="w-3.5 h-3.5" />
-                      N/A
-                    </div>
+                  {isSyncing ? (
+                    <>
+                      <div
+                        className="h-4 w-16 ml-auto rounded animate-pulse mb-1"
+                        style={{ backgroundColor: 'var(--border)' }}
+                      />
+                      <div
+                        className="text-[10px] font-semibold tracking-wider"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        SYNCING
+                      </div>
+                    </>
+                  ) : isUnavailable ? (
+                    <>
+                      <div
+                        className="inline-flex items-center justify-end gap-1 text-[11px] font-bold"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        <AlertTriangle className="w-3 h-3" style={{ color: 'var(--negative)' }} />
+                        —
+                      </div>
+                      <div
+                        className="text-[10px] font-semibold tracking-wider"
+                        style={{ color: 'var(--text-muted)' }}
+                      >
+                        VIEW CHART
+                      </div>
+                    </>
                   ) : (
-                    <div
-                      className="text-sm sm:text-base font-bold tracking-tight tabular-nums leading-tight"
-                      style={{ color: 'var(--text-bright)' }}
-                    >
-                      {formatPrice(item.price, item.decimals)}
-                    </div>
+                    <>
+                      <div
+                        className="text-sm sm:text-base font-bold tracking-tight tabular-nums leading-tight"
+                        style={{ color: 'var(--text-bright)' }}
+                      >
+                        {formatPrice(item.price, item.decimals)}
+                      </div>
+                      <div
+                        className="inline-flex items-center justify-end gap-1 text-[11px] font-semibold tabular-nums"
+                        style={{
+                          color: isPositive
+                            ? 'var(--accent)'
+                            : isNegative
+                              ? 'var(--negative)'
+                              : 'var(--text-muted)',
+                        }}
+                      >
+                        {isPositive && <TrendingUp className="w-3 h-3" />}
+                        {isNegative && <TrendingDown className="w-3 h-3" />}
+                        {item.changePercent !== null
+                          ? `${isPositive ? '+' : ''}${item.changePercent.toFixed(2)}%`
+                          : '0.00%'}
+                      </div>
+                    </>
                   )}
-                  <div
-                    className="inline-flex items-center justify-end gap-1 text-[11px] font-semibold tabular-nums"
-                    style={{
-                      color: isUnavailable
-                        ? 'var(--text-muted)'
-                        : isPositive
-                          ? 'var(--accent)'
-                          : isNegative
-                            ? 'var(--negative)'
-                            : 'var(--text-muted)',
-                    }}
-                  >
-                    {!isUnavailable && isPositive && <TrendingUp className="w-3 h-3" />}
-                    {!isUnavailable && isNegative && <TrendingDown className="w-3 h-3" />}
-                    {isUnavailable
-                      ? 'UNAVAILABLE'
-                      : item.changePercent !== null
-                        ? `${isPositive ? '+' : ''}${item.changePercent.toFixed(2)}%`
-                        : '0.00%'}
-                  </div>
                 </div>
               </div>
             );

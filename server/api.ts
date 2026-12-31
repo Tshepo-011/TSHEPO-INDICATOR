@@ -1,10 +1,8 @@
-import express, { NextFunction, Request, Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { getApp, getApps, initializeApp } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
 import { GoogleGenAI } from '@google/genai';
 import {
   INSTRUMENTS,
@@ -54,12 +52,22 @@ function resolveFirebaseProjectId(): string | undefined {
   return undefined;
 }
 
-// Initialize Firebase Admin solely for stateless verifyIdToken() (requires no IAM)
-const firebaseProjectId = resolveFirebaseProjectId();
-const adminApp = getApps().length
-  ? getApp()
-  : initializeApp(firebaseProjectId ? { projectId: firebaseProjectId } : undefined);
-const adminAuth = getAuth(adminApp);
+// Lazy-load Firebase Admin solely for stateless verifyIdToken() on MT5 routes
+// so public market data routes never fail or slow down on serverless cold starts.
+let cachedAdminAuth: { verifyIdToken: (token: string) => Promise<{ uid: string; email?: string }> } | null = null;
+async function getAdminAuth() {
+  if (cachedAdminAuth) return cachedAdminAuth;
+  const [{ getApp, getApps, initializeApp }, { getAuth }] = await Promise.all([
+    import('firebase-admin/app'),
+    import('firebase-admin/auth'),
+  ]);
+  const firebaseProjectId = resolveFirebaseProjectId();
+  const adminApp = getApps().length
+    ? getApp()
+    : initializeApp(firebaseProjectId ? { projectId: firebaseProjectId } : undefined);
+  cachedAdminAuth = getAuth(adminApp);
+  return cachedAdminAuth;
+}
 
 // AES-256-GCM encryption key for MT5 broker credentials kept strictly in backend memory
 const rawMt5Key = process.env.MT5_ENCRYPTION_KEY?.trim() || '';
@@ -123,6 +131,7 @@ async function requireFirebaseAuth(req: AuthedRequest, res: Response, next: Next
     return;
   }
   try {
+    const adminAuth = await getAdminAuth();
     const decoded = await adminAuth.verifyIdToken(token);
     req.userId = decoded.uid;
     req.userEmail = decoded.email;
@@ -231,7 +240,7 @@ async function fetchYahooChart(
       'User-Agent': 'Mozilla/5.0 (compatible; TshepoIndicator/1.0)',
       Accept: 'application/json',
     },
-    signal: AbortSignal.timeout(5500),
+    signal: AbortSignal.timeout(4500),
   });
 
   if (!res.ok) {
@@ -655,7 +664,7 @@ const ANALYSIS_SCHEMA = {
 };
 
 // ---- Shared API Router (works on Express and Netlify Functions) ----
-const apiRouter = express.Router();
+export const apiRouter = express.Router();
 
 apiRouter.get('/health', (_req: Request, res: Response) => {
   res.json({
