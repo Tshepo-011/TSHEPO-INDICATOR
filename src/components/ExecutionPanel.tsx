@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -20,17 +20,16 @@ import {
 } from '../shared/markets.ts';
 
 export type ExecutionStatusLabel =
-  | 'Waiting for execution'
-  | 'Sending command'
-  | 'Command queued'
-  | 'MT5 connected'
-  | 'MT5 received command'
-  | 'Executing demo orders'
-  | 'Partially executed'
-  | 'Successfully executed'
-  | 'Rejected'
-  | 'Expired'
-  | 'MT5 offline';
+  | 'WAITING FOR COMMAND'
+  | 'VALIDATING SIGNAL'
+  | 'AUTHENTICATING USER'
+  | 'SENDING REQUEST'
+  | 'WAITING FOR MT5'
+  | 'DRY-RUN RECEIVED'
+  | 'DRY-RUN VALIDATED'
+  | 'EXPIRED'
+  | 'REJECTED'
+  | 'CONNECTION ERROR';
 
 const CLOUDFLARE_EXECUTE_URL =
   'https://tshepo-trading-bridge.tshepoclipping730.workers.dev/api/execute';
@@ -38,26 +37,16 @@ const CLOUDFLARE_EXECUTE_URL =
 const FIXED_LOT_SIZE = 0.01;
 const MIN_TRADES = 1;
 const MAX_TRADES = 10;
-
-const KNOWN_STATUSES: ExecutionStatusLabel[] = [
-  'Waiting for execution',
-  'Sending command',
-  'Command queued',
-  'MT5 connected',
-  'MT5 received command',
-  'Executing demo orders',
-  'Partially executed',
-  'Successfully executed',
-  'Rejected',
-  'Expired',
-  'MT5 offline',
-];
+const SIGNAL_MAX_AGE_MS = 5 * 60 * 1000; // 5 minutes
 
 function sanitizeServerText(input: string): string {
   return input
     .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED]')
     .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[TOKEN REDACTED]')
-    .replace(/("?(?:token|secret|password|deviceToken|bridgeSecret|authorization|apiKey)"?\s*[:=]\s*)"?[^",\s}]+"?/gi, '$1"[REDACTED]"')
+    .replace(
+      /("?(?:token|secret|password|deviceToken|bridgeSecret|authorization|apiKey|idToken)"?\s*[:=]\s*)"?[^",\s}]+"?/gi,
+      '$1"[REDACTED]"'
+    )
     .trim()
     .slice(0, 320);
 }
@@ -70,16 +59,80 @@ function sanitizeJsonForDisplay(value: unknown): string {
   }
 }
 
-function isConfirmedMt5Execution(data: Record<string, unknown>): boolean {
-  const statusStr = typeof data.status === 'string' ? data.status.toLowerCase() : '';
-  const hasConfirmFlag =
-    data.mt5Confirmed === true ||
-    data.confirmedByMt5 === true ||
-    (data.executionSource === 'mt5' && data.executed === true);
-  if (hasConfirmFlag && (data.executed === true || statusStr.includes('executed'))) {
-    return true;
+function makeIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `idem_${crypto.randomUUID()}`;
   }
-  return false;
+  const rand = Math.random().toString(36).slice(2, 12);
+  return `idem_${Date.now()}_${rand}`;
+}
+
+function validateSignalForDryRun(
+  analysis: TradeAnalysisResult,
+  tradesCount: number
+): { ok: true } | { ok: false; status: 'REJECTED' | 'EXPIRED'; message: string } {
+  if (analysis.decision !== 'BUY' && analysis.decision !== 'SELL') {
+    return {
+      ok: false,
+      status: 'REJECTED',
+      message: 'Signal direction must be BUY or SELL.',
+    };
+  }
+  if (!analysis.pair || !analysis.timeframe) {
+    return {
+      ok: false,
+      status: 'REJECTED',
+      message: 'Signal is missing symbol or timeframe.',
+    };
+  }
+  if (!Number.isInteger(tradesCount) || tradesCount < MIN_TRADES || tradesCount > MAX_TRADES) {
+    return {
+      ok: false,
+      status: 'REJECTED',
+      message: 'Number of trades must be between 1 and 10.',
+    };
+  }
+  const { entryPrice, stopLoss, tp1 } = analysis;
+  if (
+    !Number.isFinite(entryPrice) ||
+    !Number.isFinite(stopLoss) ||
+    !Number.isFinite(tp1) ||
+    entryPrice <= 0 ||
+    stopLoss <= 0 ||
+    tp1 <= 0
+  ) {
+    return {
+      ok: false,
+      status: 'REJECTED',
+      message: 'Signal contains invalid entry, stop loss, or take profit values.',
+    };
+  }
+  if (analysis.decision === 'BUY' && !(stopLoss < entryPrice && entryPrice < tp1)) {
+    return {
+      ok: false,
+      status: 'REJECTED',
+      message: 'Invalid BUY levels: Stop Loss must be below Entry and Take Profit above Entry.',
+    };
+  }
+  if (analysis.decision === 'SELL' && !(tp1 < entryPrice && entryPrice < stopLoss)) {
+    return {
+      ok: false,
+      status: 'REJECTED',
+      message: 'Invalid SELL levels: Take Profit must be below Entry and Stop Loss above Entry.',
+    };
+  }
+  if (analysis.analyzedAt) {
+    const ts = Date.parse(analysis.analyzedAt);
+    if (Number.isFinite(ts) && Date.now() - ts > SIGNAL_MAX_AGE_MS) {
+      return {
+        ok: false,
+        status: 'EXPIRED',
+        message:
+          'This signal is older than 5 minutes and has expired. Expired commands are never queued or executed — run a fresh scan first.',
+      };
+    }
+  }
+  return { ok: true };
 }
 
 function mapCloudflareStatus(
@@ -87,38 +140,41 @@ function mapCloudflareStatus(
   ok: boolean,
   data: Record<string, unknown>
 ): ExecutionStatusLabel {
-  const rawStatus = typeof data.status === 'string' ? data.status.trim() : '';
+  const rawStatus =
+    typeof data.status === 'string'
+      ? data.status.trim().toUpperCase().replace(/_/g, ' ')
+      : '';
+  const rawLower = rawStatus.toLowerCase();
 
   if (ok) {
-    if (isConfirmedMt5Execution(data)) {
-      return 'Successfully executed';
+    // Strictly dry-run statuses only — never show EXECUTED / SUCCESSFUL TRADE.
+    if (rawLower.includes('expired')) return 'EXPIRED';
+    if (rawLower.includes('reject') || rawLower.includes('invalid')) return 'REJECTED';
+    if (rawLower.includes('dry-run validated') || rawLower.includes('dry run validated') || rawLower === 'validated') {
+      return 'DRY-RUN VALIDATED';
     }
-    if (rawStatus.toLowerCase() === 'partially executed' && Number(data.executedCount) > 0) {
-      return 'Partially executed';
+    if (rawLower.includes('dry-run received') || rawLower.includes('dry run received') || rawLower === 'received') {
+      return 'DRY-RUN RECEIVED';
     }
-    // Never show "Successfully executed" unless MT5 actually confirmed execution
-    if (rawStatus.toLowerCase() === 'successfully executed' || rawStatus.toLowerCase() === 'executed') {
-      return 'Command queued';
-    }
-    const matched = KNOWN_STATUSES.find((s) => s.toLowerCase() === rawStatus.toLowerCase());
-    if (matched && matched !== 'Successfully executed' && matched !== 'Waiting for execution') {
-      return matched;
-    }
-    return 'Command queued';
+    return 'WAITING FOR MT5';
   }
 
-  if (httpStatus === 503 || rawStatus.toLowerCase() === 'mt5 offline') {
-    return 'MT5 offline';
+  if (httpStatus === 500 || httpStatus === 503 || httpStatus === 502 || httpStatus === 504) {
+    return 'CONNECTION ERROR';
   }
-  if (rawStatus.toLowerCase() === 'expired') {
-    return 'Expired';
+  if (rawLower.includes('expired')) {
+    return 'EXPIRED';
   }
-  return 'Rejected';
+  if (httpStatus === 400 || httpStatus === 401 || httpStatus === 403 || httpStatus === 423) {
+    return 'REJECTED';
+  }
+  return 'REJECTED';
 }
 
 function buildStatusMessage(
   httpStatus: number,
   ok: boolean,
+  status: ExecutionStatusLabel,
   data: Record<string, unknown>,
   rawText: string
 ): string {
@@ -131,38 +187,64 @@ function buildStatusMessage(
           ? data.reason
           : rawText;
   const detail = backendDetailRaw ? sanitizeServerText(backendDetailRaw) : '';
+  const mt5OfflineFlag =
+    data.mt5Connected === false ||
+    data.mt5Offline === true ||
+    /offline|not connected/i.test(detail);
 
   if (ok) {
-    if (isConfirmedMt5Execution(data)) {
-      return detail || `HTTP ${httpStatus} — Execution confirmed by MT5.`;
+    if (mt5OfflineFlag) {
+      return detail
+        ? `MT5 is offline — command was not received by MT5. (${detail})`
+        : 'MT5 is offline — command was not received by MT5. Expired commands will not execute after reconnection.';
     }
-    return (
-      detail ||
-      `HTTP ${httpStatus} — Command accepted by Cloudflare Worker. Awaiting MT5 confirmation; not marked executed.`
-    );
+    if (status === 'DRY-RUN VALIDATED') {
+      return detail
+        ? `${detail} (Dry-run validation only — no order was placed.)`
+        : `HTTP ${httpStatus} — Dry-run command validated by MT5 TshepoBridgeConnector EA. No trade was opened.`;
+    }
+    if (status === 'DRY-RUN RECEIVED') {
+      return detail
+        ? `${detail} (Dry-run received — no order was placed.)`
+        : `HTTP ${httpStatus} — Dry-run command received by MT5. Awaiting validation; no trade was opened.`;
+    }
+    if (status === 'EXPIRED') {
+      return detail || `HTTP ${httpStatus} — Command expired and will not execute after reconnection.`;
+    }
+    if (status === 'REJECTED') {
+      return detail || `HTTP ${httpStatus} — Command was rejected by the bridge. No order was placed.`;
+    }
+    return detail
+      ? `HTTP ${httpStatus} — ${detail} (No order was placed; awaiting MT5 TshepoBridgeConnector EA.)`
+      : `HTTP ${httpStatus} — Command queued at Cloudflare Worker. Waiting for MT5 TshepoBridgeConnector EA (dry-run only; no trade opened).`;
   }
 
   switch (httpStatus) {
-    case 401:
-      return detail
-        ? `HTTP 401 — Unauthorized: ${detail}`
-        : 'HTTP 401 — Unauthorized: Your Firebase login token was rejected or expired. Please sign in again.';
-    case 403:
-      return detail
-        ? `HTTP 403 — Forbidden: ${detail}`
-        : 'HTTP 403 — Forbidden: Your account is not authorized to execute trades on the bridge.';
     case 400:
       return detail
-        ? `HTTP 400 — Bad Request: ${detail}`
-        : 'HTTP 400 — Bad Request: The backend rejected the submitted trade parameters.';
+        ? `HTTP 400 — Invalid trading request: ${detail}`
+        : 'HTTP 400 — Invalid trading request: The bridge rejected the submitted parameters.';
+    case 401:
+      return detail
+        ? `HTTP 401 — Login or authentication problem: ${detail}`
+        : 'HTTP 401 — Login or authentication problem: Your Firebase session token was rejected or expired. Sign in again and retry.';
+    case 403:
+      return detail
+        ? `HTTP 403 — Account or device not authorized: ${detail}`
+        : 'HTTP 403 — Account or device not authorized to send commands to this bridge.';
     case 423:
       return detail
-        ? `HTTP 423 — Trading Locked: ${detail}`
-        : 'HTTP 423 — Trading Locked: Execution is currently disabled on the Cloudflare Worker. No order was placed.';
+        ? `HTTP 423 — Execution currently disabled: ${detail}`
+        : 'HTTP 423 — Execution currently disabled on the Cloudflare Worker. No command was queued or placed.';
+    case 500:
+    case 503:
+      return detail
+        ? `HTTP ${httpStatus} — Server temporarily unavailable: ${detail}`
+        : `HTTP ${httpStatus} — Server temporarily unavailable. You can safely retry using the same idempotency key.`;
     default:
       return detail
         ? `HTTP ${httpStatus} — ${detail}`
-        : `Cloudflare Worker returned HTTP ${httpStatus}. No order was executed.`;
+        : `Cloudflare Worker returned HTTP ${httpStatus}. Command was not executed.`;
   }
 }
 
@@ -186,7 +268,6 @@ interface ExecutionResult {
   message: string;
   httpStatus?: number;
   rawResponse?: string;
-  executedCount?: number;
   updatedAt?: string;
 }
 
@@ -197,14 +278,6 @@ interface ExecutionPanelProps {
   onRequireAuth: () => void;
 }
 
-function makeClientRequestId(): string {
-  const rand =
-    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? crypto.randomUUID().replace(/-/g, '').slice(0, 12)
-      : Math.random().toString(36).slice(2, 14);
-  return `req_${Date.now()}_${rand}`;
-}
-
 function getStatusVisual(status: ExecutionStatusLabel): {
   color: string;
   border: string;
@@ -212,34 +285,33 @@ function getStatusVisual(status: ExecutionStatusLabel): {
   icon: typeof CheckCircle2;
 } {
   switch (status) {
-    case 'Successfully executed':
-    case 'MT5 connected':
+    case 'DRY-RUN VALIDATED':
       return {
         color: 'var(--accent)',
         border: 'var(--accent)',
         bg: 'rgba(0, 255, 85, 0.1)',
         icon: CheckCircle2,
       };
-    case 'Command queued':
-    case 'MT5 received command':
-    case 'Executing demo orders':
-    case 'Sending command':
-    case 'Partially executed':
+    case 'DRY-RUN RECEIVED':
+    case 'WAITING FOR MT5':
+    case 'VALIDATING SIGNAL':
+    case 'AUTHENTICATING USER':
+    case 'SENDING REQUEST':
       return {
         color: '#f5a623',
         border: 'rgba(245, 166, 35, 0.55)',
         bg: 'rgba(245, 166, 35, 0.1)',
         icon: Clock,
       };
-    case 'Rejected':
-    case 'Expired':
+    case 'REJECTED':
+    case 'EXPIRED':
       return {
         color: 'var(--negative)',
         border: 'rgba(255, 51, 79, 0.5)',
         bg: 'rgba(255, 51, 79, 0.1)',
         icon: XCircle,
       };
-    case 'MT5 offline':
+    case 'CONNECTION ERROR':
       return {
         color: 'var(--negative)',
         border: 'rgba(255, 51, 79, 0.45)',
@@ -264,18 +336,35 @@ export function ExecutionPanel({
 }: ExecutionPanelProps) {
   const [tradesCount, setTradesCount] = useState<number>(1);
   const [confirmOpen, setConfirmOpen] = useState<boolean>(false);
-  const [pendingRequestId, setPendingRequestId] = useState<string>('');
+  const [pendingIdempotencyKey, setPendingIdempotencyKey] = useState<string>('');
   const [submitting, setSubmitting] = useState<boolean>(false);
+  const [canRetrySameKey, setCanRetrySameKey] = useState<boolean>(false);
   const [bridgeStatus, setBridgeStatus] = useState<BridgeStatus | null>(null);
   const [bridgeLoading, setBridgeLoading] = useState<boolean>(false);
   const [execution, setExecution] = useState<ExecutionResult>({
     requestId: '',
-    status: 'Waiting for execution',
-    message: 'Review levels and choose 1 to 10 demo orders before executing.',
+    status: 'WAITING FOR COMMAND',
+    message: 'Demo dry-run queue only. Review levels and select 1 to 10 trades before sending.',
   });
+
+  // Preserve the idempotency key per user submission so retries never create duplicates.
+  const idempotencyKeyRef = useRef<string>('');
+  const idempotencyFingerprintRef = useRef<string>('');
+  const keyWasRejectedRef = useRef<boolean>(false);
 
   const totalVolume = Number((tradesCount * FIXED_LOT_SIZE).toFixed(2));
   const isBuy = analysis.decision === 'BUY';
+
+  const submissionFingerprint = [
+    analysis.pair,
+    analysis.timeframe,
+    analysis.decision,
+    analysis.entryPrice,
+    analysis.stopLoss,
+    analysis.tp1,
+    tradesCount,
+    analysis.analyzedAt || '',
+  ].join('|');
 
   const loadBridgeStatus = useCallback(async () => {
     setBridgeLoading(true);
@@ -297,48 +386,123 @@ export function ExecutionPanel({
     loadBridgeStatus();
   }, [loadBridgeStatus]);
 
-  // Reset execution panel whenever a new scanner signal arrives
+  // Reset execution panel and idempotency key whenever a new scanner signal arrives
   useEffect(() => {
+    idempotencyKeyRef.current = '';
+    idempotencyFingerprintRef.current = '';
+    keyWasRejectedRef.current = false;
     setConfirmOpen(false);
-    setPendingRequestId('');
+    setPendingIdempotencyKey('');
     setSubmitting(false);
+    setCanRetrySameKey(false);
     setExecution({
       requestId: '',
-      status: 'Waiting for execution',
-      message: 'Review levels and choose 1 to 10 demo orders before executing.',
+      status: 'WAITING FOR COMMAND',
+      message: 'Demo dry-run queue only. Review levels and select 1 to 10 trades before sending.',
     });
   }, [analysis.analyzedAt, analysis.pair, analysis.timeframe]);
+
+  const getOrCreateIdempotencyKey = (): string => {
+    const sameSubmission =
+      Boolean(idempotencyKeyRef.current) &&
+      idempotencyFingerprintRef.current === submissionFingerprint;
+
+    // Reuse the existing key on retries or unchanged submissions unless the
+    // backend definitively rejected the previous submission.
+    if (sameSubmission && !keyWasRejectedRef.current) {
+      return idempotencyKeyRef.current;
+    }
+
+    const freshKey = makeIdempotencyKey();
+    idempotencyKeyRef.current = freshKey;
+    idempotencyFingerprintRef.current = submissionFingerprint;
+    keyWasRejectedRef.current = false;
+    return freshKey;
+  };
 
   const handleOpenConfirm = () => {
     if (!isAuthenticated) {
       onRequireAuth();
       return;
     }
-    if (analysis.decision !== 'BUY' && analysis.decision !== 'SELL') return;
-    setPendingRequestId(makeClientRequestId());
+    const validation = validateSignalForDryRun(analysis, tradesCount);
+    if (!validation.ok) {
+      setExecution({
+        requestId: '',
+        status: validation.status,
+        message: validation.message,
+        updatedAt: new Date().toISOString(),
+      });
+      return;
+    }
+    const key = getOrCreateIdempotencyKey();
+    setPendingIdempotencyKey(key);
     setConfirmOpen(true);
   };
 
-  const handleConfirmExecute = async () => {
-    if (!auth.currentUser || !pendingRequestId) {
-      setConfirmOpen(false);
+  const submitCommand = async (idempotencyKey: string) => {
+    setConfirmOpen(false);
+    setSubmitting(true);
+    setCanRetrySameKey(false);
+
+    // 1. VALIDATING SIGNAL
+    setExecution({
+      requestId: idempotencyKey,
+      status: 'VALIDATING SIGNAL',
+      message: 'Checking symbol, direction, price geometry, trade count (1–10), and expiry...',
+    });
+
+    const validation = validateSignalForDryRun(analysis, tradesCount);
+    if (!validation.ok) {
+      keyWasRejectedRef.current = true;
+      setExecution({
+        requestId: idempotencyKey,
+        status: validation.status,
+        message: validation.message,
+        updatedAt: new Date().toISOString(),
+      });
+      setSubmitting(false);
+      return;
+    }
+
+    // 2. AUTHENTICATING USER
+    if (!auth.currentUser) {
+      setSubmitting(false);
       onRequireAuth();
       return;
     }
 
-    setConfirmOpen(false);
-    setSubmitting(true);
     setExecution({
-      requestId: pendingRequestId,
-      status: 'Sending command',
-      message: 'Authenticating session and sending command to Cloudflare Worker...',
+      requestId: idempotencyKey,
+      status: 'AUTHENTICATING USER',
+      message: 'Refreshing Firebase authentication session securely...',
+    });
+
+    let idToken: string;
+    try {
+      // Never log or expose the Firebase ID token in UI, state, or console.
+      idToken = await auth.currentUser.getIdToken(true);
+    } catch {
+      keyWasRejectedRef.current = true;
+      setExecution({
+        requestId: idempotencyKey,
+        status: 'REJECTED',
+        message: 'Login or authentication problem: Unable to refresh your Firebase session. Please sign in again.',
+        updatedAt: new Date().toISOString(),
+      });
+      setSubmitting(false);
+      return;
+    }
+
+    // 3. SENDING REQUEST
+    setExecution({
+      requestId: idempotencyKey,
+      status: 'SENDING REQUEST',
+      message: 'Sending demo dry-run command to Cloudflare Worker queue...',
     });
 
     try {
-      // Always request a fresh Firebase ID token; never log or render it.
-      const idToken = await auth.currentUser.getIdToken(true);
-
-      // Do not send lotSize — the backend enforces the fixed 0.01 lot size.
+      // Never send lotSize — the backend enforces the fixed 0.01 lot size per trade.
       const payload = {
         symbol: analysis.pair,
         direction: analysis.decision,
@@ -347,6 +511,7 @@ export function ExecutionPanel({
         takeProfit: analysis.tp1,
         timeframe: analysis.timeframe,
         numberOfTrades: tradesCount,
+        idempotencyKey,
       };
 
       const res = await fetch(CLOUDFLARE_EXECUTE_URL, {
@@ -372,20 +537,36 @@ export function ExecutionPanel({
       }
 
       const returnedId =
-        typeof data.requestId === 'string' && data.requestId
-          ? data.requestId
-          : typeof data.id === 'string' && data.id
-            ? data.id
+        typeof data.idempotencyKey === 'string' && data.idempotencyKey
+          ? data.idempotencyKey
+          : typeof data.requestId === 'string' && data.requestId
+            ? data.requestId
             : typeof data.commandId === 'string' && data.commandId
               ? data.commandId
-              : pendingRequestId;
+              : typeof data.id === 'string' && data.id
+                ? data.id
+                : idempotencyKey;
 
       const status = mapCloudflareStatus(res.status, res.ok, data);
-      const message = buildStatusMessage(res.status, res.ok, data, rawText);
+      const message = buildStatusMessage(res.status, res.ok, status, data, rawText);
       const rawDisplay =
         Object.keys(data).length > 0
           ? sanitizeJsonForDisplay(data)
           : sanitizeServerText(rawText);
+
+      // Keep the same key for retry on transient 500/503/5xx server errors;
+      // allow a fresh key only after definitive 400/401/403/423/EXPIRED/REJECTED responses.
+      const isTransientServerError = res.status >= 500 && res.status <= 599;
+      if (isTransientServerError) {
+        keyWasRejectedRef.current = false;
+        setCanRetrySameKey(true);
+      } else if (!res.ok || status === 'REJECTED' || status === 'EXPIRED') {
+        keyWasRejectedRef.current = true;
+        setCanRetrySameKey(false);
+      } else {
+        keyWasRejectedRef.current = false;
+        setCanRetrySameKey(false);
+      }
 
       setExecution({
         requestId: returnedId,
@@ -393,24 +574,45 @@ export function ExecutionPanel({
         message,
         httpStatus: res.status,
         rawResponse: rawDisplay || undefined,
-        executedCount: typeof data.executedCount === 'number' ? data.executedCount : undefined,
         updatedAt: typeof data.updatedAt === 'string' ? data.updatedAt : new Date().toISOString(),
       });
     } catch (err) {
+      // Preserve idempotency key so retrying never duplicates a queued command.
+      keyWasRejectedRef.current = false;
+      setCanRetrySameKey(true);
+
       const errText = err instanceof Error ? err.message : 'Network error';
       const isNetworkOrCors =
         err instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(errText);
       setExecution({
-        requestId: pendingRequestId,
-        status: 'MT5 offline',
+        requestId: idempotencyKey,
+        status: 'CONNECTION ERROR',
         message: isNetworkOrCors
-          ? 'Network error: Unable to reach the Cloudflare Worker. Check your internet connection or verify this site origin is allowed by Worker CORS headers.'
-          : `Request failed: ${sanitizeServerText(errText)}`,
+          ? 'Connection error: Command was not confirmed received by Cloudflare or MT5. Check your network connection (or verify this origin is allowed in Worker CORS settings), then retry using the same idempotency key.'
+          : `Connection error: ${sanitizeServerText(errText)}`,
         updatedAt: new Date().toISOString(),
       });
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleConfirmExecute = async () => {
+    if (!auth.currentUser || !pendingIdempotencyKey) {
+      setConfirmOpen(false);
+      onRequireAuth();
+      return;
+    }
+    await submitCommand(pendingIdempotencyKey);
+  };
+
+  const handleRetrySameRequest = async () => {
+    if (!isAuthenticated || !auth.currentUser) {
+      onRequireAuth();
+      return;
+    }
+    if (!idempotencyKeyRef.current) return;
+    await submitCommand(idempotencyKeyRef.current);
   };
 
   const statusMeta = getStatusVisual(execution.status);
@@ -587,7 +789,7 @@ export function ExecutionPanel({
         >
           {submitting ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
           {submitting
-            ? 'SENDING DEMO COMMAND...'
+            ? 'SENDING DEMO REQUEST...'
             : `EXECUTE ${tradesCount} × 0.01 ${analysis.decision} ${analysis.pair} (DEMO)`}
         </button>
       ) : (
@@ -602,7 +804,7 @@ export function ExecutionPanel({
         </button>
       )}
 
-      {/* Execution Status Panel */}
+      {/* Command Status Panel */}
       <div
         className="rounded-xl border p-3.5 space-y-2"
         style={{ borderColor: statusMeta.border, backgroundColor: statusMeta.bg }}
@@ -627,8 +829,8 @@ export function ExecutionPanel({
             )}
           </div>
           {execution.requestId && (
-            <span className="text-[10px] font-mono tabular-nums" style={{ color: 'var(--text-muted)' }}>
-              ID: {execution.requestId}
+            <span className="text-[10px] font-mono tabular-nums break-all" style={{ color: 'var(--text-muted)' }}>
+              KEY: {execution.requestId}
             </span>
           )}
         </div>
@@ -647,9 +849,17 @@ export function ExecutionPanel({
             Response: {execution.rawResponse}
           </div>
         )}
-        {execution.executedCount !== undefined && execution.executedCount > 0 && (
-          <div className="text-[10px] font-bold tracking-wider" style={{ color: 'var(--accent)' }}>
-            DEMO ORDERS FILLED: {execution.executedCount} / {tradesCount}
+        {canRetrySameKey && !submitting && (
+          <div className="pt-1">
+            <button
+              type="button"
+              onClick={handleRetrySameRequest}
+              className="app-btn-ghost inline-flex items-center gap-1.5 px-3 py-1.5 text-[10px] font-bold tracking-wider uppercase cursor-pointer"
+              style={{ borderColor: statusMeta.border, color: statusMeta.color }}
+            >
+              <RefreshCw className="w-3 h-3" />
+              RETRY WITH SAME KEY
+            </button>
           </div>
         )}
       </div>
@@ -669,7 +879,7 @@ export function ExecutionPanel({
               <div className="flex items-center gap-2">
                 <AlertTriangle className="w-5 h-5" style={{ color: 'var(--accent)' }} />
                 <h3 className="text-sm font-bold tracking-wider uppercase" style={{ color: 'var(--accent)' }}>
-                  CONFIRM DEMO EXECUTION
+                  CONFIRM DEMO DRY-RUN
                 </h3>
               </div>
               <button
@@ -685,8 +895,8 @@ export function ExecutionPanel({
 
             <div className="rounded-xl border p-3.5 space-y-2 text-xs tabular-nums" style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}>
               <div className="flex justify-between">
-                <span style={{ color: 'var(--text-muted)' }}>Account Mode</span>
-                <span className="font-bold" style={{ color: 'var(--accent)' }}>HEADWAY MT5 DEMO ONLY</span>
+                <span style={{ color: 'var(--text-muted)' }}>Mode</span>
+                <span className="font-bold" style={{ color: 'var(--accent)' }}>MT5 DEMO DRY-RUN QUEUE</span>
               </div>
               <div className="flex justify-between">
                 <span style={{ color: 'var(--text-muted)' }}>Symbol &amp; Direction</span>
@@ -701,19 +911,21 @@ export function ExecutionPanel({
                 </span>
               </div>
               <div className="flex justify-between">
-                <span style={{ color: 'var(--text-muted)' }}>Orders &amp; Volume</span>
+                <span style={{ color: 'var(--text-muted)' }}>Trades &amp; Total Volume</span>
                 <span className="font-bold" style={{ color: 'var(--text-bright)' }}>
                   {tradesCount} × 0.01 = {totalVolume.toFixed(2)} lots
                 </span>
               </div>
-              <div className="flex justify-between border-t pt-2" style={{ borderColor: 'var(--border)' }}>
-                <span style={{ color: 'var(--text-muted)' }}>Request ID</span>
-                <span className="font-mono text-[10px]" style={{ color: 'var(--text-muted)' }}>{pendingRequestId}</span>
+              <div className="flex justify-between gap-2 border-t pt-2" style={{ borderColor: 'var(--border)' }}>
+                <span className="shrink-0" style={{ color: 'var(--text-muted)' }}>Idempotency Key</span>
+                <span className="font-mono text-[10px] break-all text-right" style={{ color: 'var(--text-muted)' }}>
+                  {pendingIdempotencyKey}
+                </span>
               </div>
             </div>
 
             <p className="text-[11px] font-sans leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-              This submits your validated command to the secure Cloudflare bridge. Orders are only placed if your Headway MT5 demo account is connected and verified as DEMO.
+              This queues a dry-run test command via Cloudflare Worker for your Windows MT5 <strong style={{ color: 'var(--text-bright)' }}>TshepoBridgeConnector</strong> EA to receive and validate. No live or demo orders will be opened during this phase.
             </p>
 
             <div className="flex gap-2.5">
