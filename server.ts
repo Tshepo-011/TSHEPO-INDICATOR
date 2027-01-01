@@ -3,6 +3,7 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { apiApp } from './server/api.ts';
+import { startEventAlertScheduler } from './server/pushAlerts.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -26,6 +27,7 @@ async function startServer() {
   }
 
   apiApp.listen(PORT, '0.0.0.0', () => {
+    startEventAlertScheduler();
     console.log(`TSHEPO INDICATOR server running on http://0.0.0.0:${PORT}`);
   });
 }

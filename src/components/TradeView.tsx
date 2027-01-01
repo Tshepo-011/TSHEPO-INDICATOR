@@ -22,6 +22,7 @@ import {
   type TradeAnalysisResult,
 } from '../shared/markets.ts';
 import { ALL_STRATEGIES, TRADING_STYLES, type TradingStyle } from '../shared/themes.ts';
+import { resolveAutoTradingStyle } from '../shared/styleRisk.ts';
 import type { TerminalPreferences } from '../lib/firestoreService.ts';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
 
@@ -36,7 +37,7 @@ interface TradeViewProps {
   isAuthenticated: boolean;
   onChangeSymbol: (symbol: string) => void;
   onChangeTimeframe: (tf: Timeframe) => void;
-  onRunAnalysis: (symbol: string, tf: Timeframe) => void;
+  onRunAnalysis: (symbol: string, tf: Timeframe, tradingStyle?: TradingStyle) => void;
   onSaveSignal: (analysis: TradeAnalysisResult) => Promise<void>;
   onSignIn: () => void;
   onOpenChart?: () => void;
@@ -80,15 +81,28 @@ export function TradeView({
   const [savedNotice, setSavedNotice] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-  const [styleChoice, setStyleChoice] = useState<string>('AUTO (AI)');
+  const [styleChoice, setStyleChoice] = useState<string>(prefs.tradingStyle || 'DAY TRADING');
 
   const instrument = INSTRUMENT_MAP[symbol] ?? INSTRUMENTS[0];
   const activeStrategy = prefs.selectedStrategies[0] || 'AI Strategy';
+  const effectiveStyle: TradingStyle =
+    styleChoice === 'AUTO (AI)'
+      ? resolveAutoTradingStyle(timeframe)
+      : TRADING_STYLES.includes(styleChoice as TradingStyle)
+        ? (styleChoice as TradingStyle)
+        : prefs.tradingStyle;
+
+  useEffect(() => {
+    if (styleChoice !== 'AUTO (AI)' && prefs.tradingStyle && prefs.tradingStyle !== styleChoice) {
+      setStyleChoice(prefs.tradingStyle);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [prefs.tradingStyle]);
 
   useEffect(() => {
     if (autoTrigger) {
       onAutoTriggerConsumed?.();
-      onRunAnalysis(symbol, timeframe);
+      onRunAnalysis(symbol, timeframe, effectiveStyle);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoTrigger]);
@@ -100,7 +114,12 @@ export function TradeView({
   }, [analysis?.analyzedAt]);
 
   const currentAnalysis =
-    analysis && analysis.pair === symbol && analysis.timeframe === timeframe ? analysis : null;
+    analysis &&
+    analysis.pair === symbol &&
+    analysis.timeframe === timeframe &&
+    (!analysis.tradingStyle || analysis.tradingStyle === effectiveStyle)
+      ? analysis
+      : null;
 
   const isBuy = currentAnalysis?.decision === 'BUY';
   const isSell = currentAnalysis?.decision === 'SELL';
@@ -169,8 +188,8 @@ export function TradeView({
     : '';
 
   const styleMetaLabel = currentAnalysis
-    ? (currentAnalysis.tradingStyle || prefs.tradingStyle || 'AUTO').replace(' TRADING', '')
-    : '';
+    ? (currentAnalysis.tradingStyle || effectiveStyle).replace(' TRADING', '')
+    : effectiveStyle.replace(' TRADING', '');
 
   return (
     <div className="space-y-4">
@@ -295,7 +314,7 @@ export function TradeView({
               style={{ color: 'var(--accent)' }}
             >
               <option value="AUTO (AI)" className="bg-black text-white">
-                AUTO (AI)
+                {`AUTO (${resolveAutoTradingStyle(timeframe).replace(' TRADING', '')})`}
               </option>
               {TRADING_STYLES.map((st) => (
                 <option key={st} value={st} className="bg-black text-white">
@@ -332,7 +351,7 @@ export function TradeView({
         {/* Full-Width Primary CTA */}
         <button
           type="button"
-          onClick={() => onRunAnalysis(symbol, timeframe)}
+          onClick={() => onRunAnalysis(symbol, timeframe, effectiveStyle)}
           disabled={analyzing}
           className="app-btn-primary w-full h-13 px-5 inline-flex items-center justify-center gap-2 text-xs sm:text-sm font-bold tracking-[0.1em] uppercase cursor-pointer disabled:opacity-65"
         >
@@ -364,7 +383,7 @@ export function TradeView({
         <div className="terminal-card p-8 text-center space-y-2.5 animate-pulse">
           <Sparkles className="hidden w-6 h-6 mx-auto" style={{ color: 'var(--accent)' }} />
           <div className="text-xs sm:text-sm font-bold tracking-wider" style={{ color: 'var(--accent)' }}>
-            ANALYZING {symbol} · {activeStrategy.toUpperCase()} · {timeframe}
+            ANALYZING {symbol} · {effectiveStyle} · {activeStrategy.toUpperCase()} · {timeframe}
           </div>
           <p className="hidden text-[11px] font-sans" style={{ color: 'var(--text-muted)' }}>
             Evaluating live market structure, EMAs, RSI, MACD, and higher-timeframe alignment...

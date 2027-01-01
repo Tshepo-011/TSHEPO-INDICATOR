@@ -1,5 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Calendar, ChevronLeft, RefreshCw, Flame } from 'lucide-react';
+import { Bell, BellRing, Calendar, CheckCircle2, ChevronLeft, Clock, Flame, RefreshCw, Send, Trash2, X } from 'lucide-react';
+import {
+  getNotificationPermission,
+  isIosRequiresHomeScreen,
+  isPushSupported,
+  readCachedAlerts,
+  removeBackgroundEventAlert,
+  scheduleBackgroundEventAlert,
+  sendBackgroundTestNotification,
+  syncRemoteAlerts,
+  type ScheduledEventAlert,
+} from '../lib/pushNotifications.ts';
 
 export interface EconomicEvent {
   id: string;
@@ -32,6 +43,28 @@ const SESSIONS: SessionConfig[] = [
 
 type DayFilter = 'TODAY' | 'TOMORROW' | 'ALL WEEK';
 
+const LEAD_TIME_PRESETS: Array<{ minutes: number; label: string }> = [
+  { minutes: 0, label: 'AT EVENT' },
+  { minutes: 10, label: '10 MIN' },
+  { minutes: 15, label: '15 MIN' },
+  { minutes: 30, label: '30 MIN' },
+  { minutes: 60, label: '1 HOUR' },
+  { minutes: 120, label: '2 HOURS' },
+];
+
+const AFFECTED_PAIRS: Record<string, string> = {
+  USD: 'EURUSD · GBPUSD · XAUUSD · US30',
+  EUR: 'EURUSD · EURJPY · EURZAR',
+  GBP: 'GBPUSD · GBPJPY · GBPZAR',
+  JPY: 'USDJPY · EURJPY · GBPJPY',
+  AUD: 'AUDUSD',
+  CAD: 'USDCAD',
+  CHF: 'USDCHF',
+  NZD: 'NZDUSD',
+  ZAR: 'USDZAR · EURZAR · GBPZAR',
+  CNY: 'AUDUSD · XAUUSD',
+};
+
 function getSessionStatus(session: SessionConfig, now: Date): { open: boolean; hoursLeft: number; minutesLeft: number } {
   const day = now.getUTCDay();
   const h = now.getUTCHours();
@@ -42,7 +75,6 @@ function getSessionStatus(session: SessionConfig, now: Date): { open: boolean; h
     day === 6 || (day === 5 && h >= 22) || (day === 0 && h < 22);
 
   if (isWeekend) {
-    // Calculate minutes until Sunday 22:00 UTC + session offset
     let daysUntilSun = (7 - day) % 7;
     if (day === 0 && h < 22) daysUntilSun = 0;
     const minsUntilFxOpen = Math.max(
@@ -77,6 +109,12 @@ function getSessionStatus(session: SessionConfig, now: Date): { open: boolean; h
 function formatDurationShort(hours: number, minutes: number): string {
   if (hours <= 0) return `${Math.max(1, minutes)}m`;
   return `${hours}h`;
+}
+
+function formatLeadShort(minutes: number): string {
+  if (minutes <= 0) return '0m';
+  if (minutes >= 60 && minutes % 60 === 0) return `${minutes / 60}h`;
+  return `${minutes}m`;
 }
 
 function CurrencyFlag({ code, className = 'w-6 h-4 rounded-[3px]' }: { code: string; className?: string }) {
@@ -231,6 +269,16 @@ export function FundamentalsView({ onBack }: FundamentalsViewProps) {
   const [highImpactOnly, setHighImpactOnly] = useState(false);
   const [dayFilter, setDayFilter] = useState<DayFilter>('ALL WEEK');
 
+  // Event alert state
+  const [scheduledAlerts, setScheduledAlerts] = useState<ScheduledEventAlert[]>(() => readCachedAlerts());
+  const [selectedEvent, setSelectedEvent] = useState<EconomicEvent | null>(null);
+  const [minutesBefore, setMinutesBefore] = useState<number>(30);
+  const [customMinutesInput, setCustomMinutesInput] = useState<string>('30');
+  const [alertBusy, setAlertBusy] = useState<boolean>(false);
+  const [testBusy, setTestBusy] = useState<boolean>(false);
+  const [alertFeedback, setAlertFeedback] = useState<{ text: string; tone: 'green' | 'red' } | null>(null);
+  const [permissionState, setPermissionState] = useState(() => getNotificationPermission());
+
   // Tick every second for the live session status & next event countdown
   useEffect(() => {
     const id = window.setInterval(() => setNow(new Date()), 1000);
@@ -262,13 +310,124 @@ export function FundamentalsView({ onBack }: FundamentalsViewProps) {
     loadCalendar();
   }, [loadCalendar]);
 
+  useEffect(() => {
+    syncRemoteAlerts()
+      .then((list) => setScheduledAlerts(list))
+      .catch(() => {
+        // Keep local cache
+      });
+  }, []);
+
+  const alertByEventId = useMemo(() => {
+    const map = new Map<string, ScheduledEventAlert>();
+    for (const item of scheduledAlerts) {
+      map.set(item.eventId, item);
+    }
+    return map;
+  }, [scheduledAlerts]);
+
+  const openEventModal = useCallback(
+    (ev: EconomicEvent) => {
+      const existing = alertByEventId.get(ev.id);
+      const mins = existing ? existing.minutesBefore : 30;
+      setSelectedEvent(ev);
+      setMinutesBefore(mins);
+      setCustomMinutesInput(String(mins));
+      setAlertFeedback(null);
+      setPermissionState(getNotificationPermission());
+    },
+    [alertByEventId]
+  );
+
+  const handleSaveAlert = async () => {
+    if (!selectedEvent) return;
+    const clampedMins = Math.max(0, Math.min(1440, Math.round(Number(minutesBefore) || 0)));
+    setAlertBusy(true);
+    setAlertFeedback(null);
+    try {
+      const saved = await scheduleBackgroundEventAlert({
+        eventId: selectedEvent.id,
+        title: selectedEvent.title,
+        country: selectedEvent.country,
+        impact: selectedEvent.impact,
+        eventDate: selectedEvent.date,
+        minutesBefore: clampedMins,
+      });
+      setScheduledAlerts((prev) => [...prev.filter((a) => a.eventId !== saved.eventId), saved]);
+      setPermissionState(getNotificationPermission());
+      const notifyTime = new Date(saved.notifyAtMs).toLocaleTimeString('en-GB', {
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      });
+      setAlertFeedback({
+        tone: 'green',
+        text: `Alert locked for ${notifyTime} (${formatLeadShort(clampedMins)} before). Background push stays active even if you close this app.`,
+      });
+    } catch (err) {
+      setPermissionState(getNotificationPermission());
+      setAlertFeedback({
+        tone: 'red',
+        text: err instanceof Error ? err.message : 'Unable to save push alert',
+      });
+    } finally {
+      setAlertBusy(false);
+    }
+  };
+
+  const handleRemoveAlert = async () => {
+    if (!selectedEvent) return;
+    setAlertBusy(true);
+    setAlertFeedback(null);
+    try {
+      await removeBackgroundEventAlert(selectedEvent.id);
+      setScheduledAlerts((prev) => prev.filter((a) => a.eventId !== selectedEvent.id));
+      setAlertFeedback({
+        tone: 'green',
+        text: 'Alert removed.',
+      });
+    } catch (err) {
+      setAlertFeedback({
+        tone: 'red',
+        text: err instanceof Error ? err.message : 'Unable to remove alert',
+      });
+    } finally {
+      setAlertBusy(false);
+    }
+  };
+
+  const handleSendTestPush = async () => {
+    if (!selectedEvent) return;
+    setTestBusy(true);
+    setAlertFeedback(null);
+    try {
+      await sendBackgroundTestNotification({
+        title: selectedEvent.title,
+        country: selectedEvent.country,
+        minutesBefore,
+      });
+      setPermissionState(getNotificationPermission());
+      setAlertFeedback({
+        tone: 'green',
+        text: 'Test push sent! Check your device notification shade.',
+      });
+    } catch (err) {
+      setPermissionState(getNotificationPermission());
+      setAlertFeedback({
+        tone: 'red',
+        text: err instanceof Error ? err.message : 'Test push failed',
+      });
+    } finally {
+      setTestBusy(false);
+    }
+  };
+
   const sessionStatuses = useMemo(
     () => SESSIONS.map((s) => ({ ...s, ...getSessionStatus(s, now) })),
     [now]
   );
 
   const openSessions = sessionStatuses.filter((s) => s.open);
-  // Pick primary open session (prefer NY > London > Tokyo > Sydney when overlapping)
   const heroSession =
     [...openSessions].sort((a, b) => {
       const rank: Record<string, number> = { 'NEW YORK': 4, LONDON: 3, TOKYO: 2, SYDNEY: 1 };
@@ -301,7 +460,6 @@ export function FundamentalsView({ onBack }: FundamentalsViewProps) {
       const d = new Date(e.date);
       if (dayFilter === 'TODAY') return isSameLocalDay(d, now);
       if (dayFilter === 'TOMORROW') return isSameLocalDay(d, tomorrow);
-      // ALL WEEK shows today onward first (or all week if late Sunday)
       return true;
     });
 
@@ -326,10 +484,15 @@ export function FundamentalsView({ onBack }: FundamentalsViewProps) {
   }, [events, highImpactOnly, dayFilter, now, tomorrow]);
 
   const CYAN = 'var(--accent)';
+  const existingAlertForSelected = selectedEvent ? alertByEventId.get(selectedEvent.id) : undefined;
+  const selectedEventMs = selectedEvent ? Date.parse(selectedEvent.date) : 0;
+  const previewNotifyMs = selectedEventMs - minutesBefore * 60_000;
+  const selectedEventEnded = selectedEvent ? selectedEventMs + 60 * 60_000 < now.getTime() : false;
+  const previewTimePassed = selectedEvent ? previewNotifyMs < now.getTime() && !selectedEventEnded : false;
 
   return (
     <div className="space-y-5">
-      {/* Header matching Fundamentals reference */}
+      {/* Header */}
       <div className="relative flex items-center justify-between pt-1 pb-4 border-b" style={{ borderColor: 'var(--border)' }}>
         <button
           type="button"
@@ -356,11 +519,26 @@ export function FundamentalsView({ onBack }: FundamentalsViewProps) {
             </h1>
           </div>
           <p className="text-[11px] sm:text-xs font-sans" style={{ color: 'var(--text-muted)' }}>
-            This week&apos;s economic calendar
+            Tap any event or bank holiday to set a background signal alert
           </p>
         </div>
 
-        <div className="w-10 h-10 shrink-0" aria-hidden="true" />
+        <div className="w-10 h-10 shrink-0 flex items-center justify-end">
+          {scheduledAlerts.length > 0 && (
+            <span
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[10px] font-bold tabular-nums"
+              style={{
+                borderColor: 'rgba(0, 255, 85, 0.45)',
+                backgroundColor: 'rgba(0, 255, 85, 0.1)',
+                color: CYAN,
+              }}
+              title={`${scheduledAlerts.length} active background alert(s)`}
+            >
+              <BellRing className="w-3 h-3" />
+              {scheduledAlerts.length}
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Market Sessions Hero */}
@@ -592,11 +770,22 @@ export function FundamentalsView({ onBack }: FundamentalsViewProps) {
                       : ev.impact === 'Medium'
                         ? '#f5a623'
                         : CYAN;
+                  const activeAlert = alertByEventId.get(ev.id);
 
                   return (
-                    <div
+                    <button
                       key={ev.id}
-                      className="terminal-card px-4 py-3 flex items-center justify-between gap-3"
+                      type="button"
+                      onClick={() => openEventModal(ev)}
+                      className="w-full text-left terminal-card px-4 py-3 flex items-center justify-between gap-3 cursor-pointer transition-colors hover:border-green-500/45"
+                      style={
+                        activeAlert
+                          ? {
+                              borderColor: 'rgba(0, 255, 85, 0.55)',
+                              backgroundColor: 'rgba(0, 255, 85, 0.04)',
+                            }
+                          : undefined
+                      }
                     >
                       <div className="flex items-start gap-3.5 min-w-0">
                         <div className="w-12 shrink-0 space-y-1">
@@ -625,6 +814,18 @@ export function FundamentalsView({ onBack }: FundamentalsViewProps) {
                             <span className="text-xs sm:text-sm font-medium text-white truncate">
                               {ev.title}
                             </span>
+                            {ev.impact === 'Holiday' && (
+                              <span
+                                className="px-1.5 py-0.5 rounded border text-[9px] font-bold tracking-wider uppercase"
+                                style={{
+                                  borderColor: 'rgba(0, 255, 85, 0.35)',
+                                  backgroundColor: 'rgba(0, 255, 85, 0.08)',
+                                  color: CYAN,
+                                }}
+                              >
+                                HOLIDAY
+                              </span>
+                            )}
                           </div>
                           {(ev.forecast || ev.previous) && (
                             <div className="flex items-center gap-3 text-[10px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
@@ -643,15 +844,320 @@ export function FundamentalsView({ onBack }: FundamentalsViewProps) {
                         </div>
                       </div>
 
-                      <div className="shrink-0">
+                      <div className="shrink-0 flex items-center gap-2.5">
+                        {activeAlert ? (
+                          <span
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-bold tabular-nums"
+                            style={{
+                              borderColor: 'rgba(0, 255, 85, 0.55)',
+                              backgroundColor: 'rgba(0, 255, 85, 0.12)',
+                              color: CYAN,
+                            }}
+                            title={`Background alert set for ${activeAlert.minutesBefore}m before`}
+                          >
+                            <BellRing className="w-3 h-3" />
+                            {formatLeadShort(activeAlert.minutesBefore)}
+                          </span>
+                        ) : (
+                          <Bell
+                            className="w-3.5 h-3.5 opacity-40"
+                            style={{ color: 'var(--text-muted)' }}
+                          />
+                        )}
                         <CurrencyFlag code={ev.country} className="w-6 h-4 rounded-[3px] shadow-sm" />
                       </div>
-                    </div>
+                    </button>
                   );
                 })}
               </div>
             </div>
           ))}
+        </div>
+      )}
+
+      {/* Event Alert Setup Modal */}
+      {selectedEvent && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Set Event Signal Alert"
+        >
+          <div
+            className="w-full max-w-md terminal-card p-5 space-y-4 border shadow-2xl max-h-[90vh] overflow-y-auto"
+            style={{
+              borderColor: 'rgba(0, 255, 85, 0.45)',
+              backgroundColor: 'var(--surface-1, #070d09)',
+            }}
+          >
+            {/* Modal Header */}
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-1 min-w-0">
+                <div className="flex items-center gap-2">
+                  <CurrencyFlag code={selectedEvent.country} className="w-5 h-3.5 rounded-[2px]" />
+                  <span className="text-[11px] font-bold tracking-[0.14em]" style={{ color: CYAN }}>
+                    {selectedEvent.country} · {selectedEvent.impact.toUpperCase()}
+                  </span>
+                </div>
+                <h2 className="text-sm sm:text-base font-bold text-white leading-snug">
+                  {selectedEvent.title}
+                </h2>
+                <div className="text-[11px] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                  Event Time:{' '}
+                  <strong className="text-white/90">
+                    {new Date(selectedEvent.date).toLocaleString('en-GB', {
+                      weekday: 'short',
+                      day: '2-digit',
+                      month: 'short',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      hour12: false,
+                    })}
+                  </strong>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setSelectedEvent(null)}
+                aria-label="Close modal"
+                className="w-8 h-8 rounded-lg border flex items-center justify-center cursor-pointer hover:bg-white/5 shrink-0"
+                style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Affected Pairs */}
+            <div
+              className="px-3 py-2 rounded-lg border text-[11px] flex items-center justify-between gap-2"
+              style={{
+                borderColor: 'var(--border)',
+                backgroundColor: 'rgba(255, 255, 255, 0.02)',
+              }}
+            >
+              <span style={{ color: 'var(--text-muted)' }}>WATCH PAIRS</span>
+              <span className="font-bold tracking-wider truncate" style={{ color: CYAN }}>
+                {AFFECTED_PAIRS[selectedEvent.country] || `${selectedEvent.country} PAIRS`}
+              </span>
+            </div>
+
+            {/* Lead-time Presets */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <label className="text-[10px] font-bold tracking-[0.14em] uppercase" style={{ color: 'var(--text-muted)' }}>
+                  NOTIFY ME BEFORE EVENT
+                </label>
+                <span className="text-[11px] font-bold tabular-nums" style={{ color: CYAN }}>
+                  {minutesBefore === 0 ? 'AT EVENT TIME' : `${minutesBefore} MINS BEFORE`}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                {LEAD_TIME_PRESETS.map((preset) => {
+                  const active = minutesBefore === preset.minutes;
+                  return (
+                    <button
+                      key={preset.minutes}
+                      type="button"
+                      onClick={() => {
+                        setMinutesBefore(preset.minutes);
+                        setCustomMinutesInput(String(preset.minutes));
+                      }}
+                      className="py-2 px-2 rounded-lg border text-[11px] font-bold tracking-wider cursor-pointer transition-colors"
+                      style={
+                        active
+                          ? {
+                              borderColor: CYAN,
+                              backgroundColor: 'rgba(0, 255, 85, 0.14)',
+                              color: CYAN,
+                            }
+                          : {
+                              borderColor: 'var(--border)',
+                              backgroundColor: 'rgba(255, 255, 255, 0.02)',
+                              color: 'var(--text-muted)',
+                            }
+                      }
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Custom minutes input */}
+              <div className="flex items-center gap-2 pt-1">
+                <span className="text-[11px] shrink-0" style={{ color: 'var(--text-muted)' }}>
+                  Custom minutes:
+                </span>
+                <input
+                  type="number"
+                  min={0}
+                  max={1440}
+                  value={customMinutesInput}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setCustomMinutesInput(val);
+                    const num = Number(val);
+                    if (Number.isFinite(num) && num >= 0 && num <= 1440) {
+                      setMinutesBefore(Math.round(num));
+                    }
+                  }}
+                  className="w-24 px-2.5 py-1.5 rounded-lg border text-xs font-bold tabular-nums text-white bg-black/40 focus:outline-none"
+                  style={{ borderColor: 'rgba(0, 255, 85, 0.35)' }}
+                />
+                <span className="text-[10px]" style={{ color: 'var(--text-muted)' }}>
+                  (0 – 1440 min)
+                </span>
+              </div>
+            </div>
+
+            {/* Notification Fire Preview */}
+            <div
+              className="px-3 py-2.5 rounded-lg border space-y-1"
+              style={{
+                borderColor: 'rgba(0, 255, 85, 0.3)',
+                backgroundColor: 'rgba(0, 255, 85, 0.05)',
+              }}
+            >
+              <div className="flex items-center gap-2 text-[11px] font-bold" style={{ color: CYAN }}>
+                <Clock className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  SIGNAL NOTIFICATION AT:{' '}
+                  {new Date(previewNotifyMs).toLocaleString('en-GB', {
+                    weekday: 'short',
+                    day: '2-digit',
+                    month: 'short',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    hour12: false,
+                  })}
+                </span>
+              </div>
+              <p className="text-[10px] font-sans leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                {selectedEventEnded
+                  ? 'This event has already ended.'
+                  : previewTimePassed
+                    ? 'This lead time is already in the past — saving will trigger immediately on the next background push check.'
+                    : 'Delivered via background Web Push — works even when you close the app or browser tab.'}
+              </p>
+            </div>
+
+            {/* Platform / Permission Guidance */}
+            {isIosRequiresHomeScreen() && (
+              <div
+                className="px-3 py-2 rounded-lg border text-[11px] font-sans"
+                style={{
+                  borderColor: 'rgba(245, 166, 35, 0.45)',
+                  backgroundColor: 'rgba(245, 166, 35, 0.08)',
+                  color: '#ffd080',
+                }}
+              >
+                iPhone/iPad: Tap <strong>Share → Add to Home Screen</strong> first, then open TSHEPO from your Home Screen icon so iOS can deliver background push notifications when closed.
+              </div>
+            )}
+
+            {!isPushSupported() && !isIosRequiresHomeScreen() && (
+              <div
+                className="px-3 py-2 rounded-lg border text-[11px] font-sans"
+                style={{
+                  borderColor: 'rgba(255, 51, 79, 0.4)',
+                  backgroundColor: 'rgba(255, 51, 79, 0.08)',
+                  color: '#ff9aa8',
+                }}
+              >
+                This browser does not support background Web Push notifications. Use Chrome, Edge, Firefox, or installed PWA mode.
+              </div>
+            )}
+
+            {permissionState === 'denied' && (
+              <div
+                className="px-3 py-2 rounded-lg border text-[11px] font-sans"
+                style={{
+                  borderColor: 'rgba(255, 51, 79, 0.4)',
+                  backgroundColor: 'rgba(255, 51, 79, 0.08)',
+                  color: '#ff9aa8',
+                }}
+              >
+                Browser notifications are currently blocked. Open site permissions in your browser settings and set Notifications to Allow.
+              </div>
+            )}
+
+            {alertFeedback && (
+              <div
+                className="px-3 py-2 rounded-lg border text-[11px] font-sans flex items-start gap-2"
+                style={{
+                  borderColor:
+                    alertFeedback.tone === 'green'
+                      ? 'rgba(0, 255, 85, 0.5)'
+                      : 'rgba(255, 51, 79, 0.5)',
+                  backgroundColor:
+                    alertFeedback.tone === 'green'
+                      ? 'rgba(0, 255, 85, 0.1)'
+                      : 'rgba(255, 51, 79, 0.1)',
+                  color: alertFeedback.tone === 'green' ? CYAN : '#ff8c9e',
+                }}
+              >
+                {alertFeedback.tone === 'green' && (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                )}
+                <span>{alertFeedback.text}</span>
+              </div>
+            )}
+
+            {/* Action Buttons */}
+            <div className="space-y-2 pt-1">
+              <button
+                type="button"
+                onClick={handleSaveAlert}
+                disabled={alertBusy || selectedEventEnded}
+                className="w-full py-2.5 px-4 rounded-xl font-bold text-xs tracking-[0.12em] uppercase cursor-pointer disabled:opacity-45 flex items-center justify-center gap-2 transition-opacity"
+                style={{
+                  backgroundColor: CYAN,
+                  color: '#031208',
+                }}
+              >
+                <BellRing className="w-4 h-4" />
+                {alertBusy
+                  ? 'SAVING ALERT...'
+                  : existingAlertForSelected
+                    ? `UPDATE ALERT (${formatLeadShort(minutesBefore)} BEFORE)`
+                    : `SET ALERT · ${formatLeadShort(minutesBefore)} BEFORE`}
+              </button>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleSendTestPush}
+                  disabled={testBusy}
+                  className="flex-1 py-2 px-3 rounded-xl border text-[11px] font-bold tracking-wider uppercase cursor-pointer disabled:opacity-50 flex items-center justify-center gap-1.5 hover:bg-white/5"
+                  style={{
+                    borderColor: 'rgba(0, 255, 85, 0.4)',
+                    color: CYAN,
+                  }}
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  {testBusy ? 'SENDING...' : 'TEST NOTIFICATION'}
+                </button>
+
+                {existingAlertForSelected && (
+                  <button
+                    type="button"
+                    onClick={handleRemoveAlert}
+                    disabled={alertBusy}
+                    className="py-2 px-3 rounded-xl border text-[11px] font-bold tracking-wider uppercase cursor-pointer disabled:opacity-50 flex items-center justify-center gap-1.5 hover:bg-red-500/10"
+                    style={{
+                      borderColor: 'rgba(255, 51, 79, 0.45)',
+                      color: '#ff5c77',
+                    }}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    REMOVE
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </div>

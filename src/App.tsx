@@ -23,7 +23,7 @@ import {
   type Timeframe,
   type TradeAnalysisResult,
 } from './shared/markets.ts';
-import { applyThemeAndShape } from './shared/themes.ts';
+import { applyThemeAndShape, type TradingStyle } from './shared/themes.ts';
 import { TopHeader } from './components/TopHeader.tsx';
 import { BottomNav, type NavTab } from './components/BottomNav.tsx';
 import { QuotesView } from './components/QuotesView.tsx';
@@ -33,6 +33,7 @@ import { HistoryView } from './components/HistoryView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { FundamentalsView } from './components/FundamentalsView.tsx';
 import { AuthModal } from './components/AuthModal.tsx';
+import { registerPushServiceWorker } from './lib/pushNotifications.ts';
 
 const PREFS_CACHE_KEY = 'tshepo_indicator_prefs_v3';
 
@@ -74,8 +75,14 @@ function buildInitialQuotes(): QuoteData[] {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<NavTab>('QUOTES');
-  const [showFundamentals, setShowFundamentals] = useState<boolean>(false);
+  const [activeTab, setActiveTab] = useState<NavTab>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('view') === 'fundamentals' ? 'SETTINGS' : 'QUOTES';
+  });
+  const [showFundamentals, setShowFundamentals] = useState<boolean>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('view') === 'fundamentals';
+  });
   const [prefs, setPrefs] = useState<TerminalPreferences>(readCachedPrefs);
   const [selectedSymbol, setSelectedSymbol] = useState<string>(() => readCachedPrefs().defaultPair);
   const [selectedTimeframe, setSelectedTimeframe] = useState<Timeframe>(
@@ -120,6 +127,29 @@ export default function App() {
       // Ignore storage quota issues
     }
   }, [prefs]);
+
+  useEffect(() => {
+    registerPushServiceWorker().catch(() => {
+      // Ignore if push/SW unavailable in restricted browser context
+    });
+
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('view') === 'fundamentals') {
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+
+    const handleSwMessage = (event: MessageEvent) => {
+      if (event.data && event.data.type === 'OPEN_FUNDAMENTALS') {
+        setActiveTab('SETTINGS');
+        setShowFundamentals(true);
+      }
+    };
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', handleSwMessage);
+      return () => navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+    }
+    return undefined;
+  }, []);
 
   useEffect(() => {
     testFirestoreConnection();
@@ -220,7 +250,8 @@ export default function App() {
   }, [user, prefs, showToast]);
 
   const handleRunAnalysis = useCallback(
-    async (symbol: string, timeframe: Timeframe) => {
+    async (symbol: string, timeframe: Timeframe, overrideStyle?: TradingStyle) => {
+      const effectiveStyle = overrideStyle ?? prefs.tradingStyle;
       setAnalyzing(true);
       setAnalysisError(null);
       try {
@@ -230,7 +261,7 @@ export default function App() {
           body: JSON.stringify({
             symbol,
             timeframe,
-            tradingStyle: prefs.tradingStyle,
+            tradingStyle: effectiveStyle,
             riskRewardTarget: prefs.riskRewardTarget,
             selectedStrategies: prefs.selectedStrategies,
             chartContext: `TradingView Advanced Chart (${symbol}, ${timeframe})`,

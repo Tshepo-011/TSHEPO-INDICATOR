@@ -16,8 +16,22 @@ import {
   type Timeframe,
   type TradeAnalysisResult,
 } from '../src/shared/markets.ts';
-import { ALL_STRATEGIES, TRADING_STYLES } from '../src/shared/themes.ts';
+import { ALL_STRATEGIES, TRADING_STYLES, type TradingStyle } from '../src/shared/themes.ts';
+import {
+  calibrateLevelsForStyle,
+  computeStyleRiskBand,
+  TRADING_STYLE_PROFILES,
+} from '../src/shared/styleRisk.ts';
 import { analyzeTechnicals } from '../src/shared/indicators.ts';
+import {
+  getOrCreateVapidKeys,
+  hashSubscriptionId,
+  listAlertsForSubscription,
+  removeEventAlert,
+  scheduleEventAlert,
+  sendTestPushNotification,
+  validatePushSubscription,
+} from './pushAlerts.ts';
 
 function getCandidateDirs(): string[] {
   const dirs = [process.cwd()];
@@ -1500,6 +1514,149 @@ apiRouter.get('/calendar', async (_req: Request, res: Response) => {
   }
 });
 
+// ==================== FUNDAMENTALS PUSH ALERT ROUTES ====================
+
+apiRouter.get('/push/vapid-public-key', async (_req: Request, res: Response) => {
+  try {
+    const vapid = await getOrCreateVapidKeys();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ publicKey: vapid.publicKey });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to initialize push keys',
+    });
+  }
+});
+
+apiRouter.get('/alerts/list', async (req: Request, res: Response) => {
+  const endpoint = String(req.query.endpoint || '').trim();
+  if (!endpoint) {
+    res.status(400).json({ error: 'Missing subscription endpoint' });
+    return;
+  }
+  try {
+    const parsedUrl = new URL(endpoint);
+    if (parsedUrl.protocol !== 'https:') {
+      res.status(400).json({ error: 'Invalid subscription endpoint protocol' });
+      return;
+    }
+    const subscriptionId = hashSubscriptionId(endpoint);
+    const alerts = await listAlertsForSubscription(subscriptionId);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ alerts });
+  } catch {
+    res.status(400).json({ error: 'Invalid subscription endpoint' });
+  }
+});
+
+apiRouter.post('/alerts/schedule', async (req: Request, res: Response) => {
+  const subscription = validatePushSubscription(req.body?.subscription);
+  if (!subscription) {
+    res.status(400).json({ error: 'Valid HTTPS PushSubscription is required' });
+    return;
+  }
+
+  const eventId = String(req.body?.eventId || '').trim().slice(0, 120);
+  const title = String(req.body?.title || '').trim().slice(0, 140);
+  const country = String(req.body?.country || '').trim().toUpperCase().slice(0, 8);
+  const impact = String(req.body?.impact || 'Low').trim().slice(0, 16);
+  const eventDate = String(req.body?.eventDate || '').trim();
+  const minutesBeforeRaw = Number(req.body?.minutesBefore);
+
+  if (!eventId || !title || !country || !eventDate || Number.isNaN(Date.parse(eventDate))) {
+    res.status(400).json({ error: 'Invalid economic event payload' });
+    return;
+  }
+
+  if (!Number.isFinite(minutesBeforeRaw) || minutesBeforeRaw < 0 || minutesBeforeRaw > 1440) {
+    res.status(400).json({ error: 'Lead time must be between 0 and 1440 minutes' });
+    return;
+  }
+
+  const minutesBefore = Math.round(minutesBeforeRaw);
+  const eventMs = Date.parse(eventDate);
+  if (eventMs + 60 * 60_000 < Date.now()) {
+    res.status(400).json({ error: 'Cannot schedule an alert for a past event' });
+    return;
+  }
+
+  try {
+    const saved = await scheduleEventAlert({
+      subscription,
+      eventId,
+      title,
+      country,
+      impact,
+      eventDate,
+      minutesBefore,
+    });
+    res.json({
+      alert: {
+        id: saved.id,
+        eventId: saved.eventId,
+        title: saved.title,
+        country: saved.country,
+        impact: saved.impact,
+        eventDate: saved.eventDate,
+        minutesBefore: saved.minutesBefore,
+        notifyAtMs: saved.notifyAtMs,
+        sent: saved.sent,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to save scheduled alert',
+    });
+  }
+});
+
+apiRouter.post('/alerts/remove', async (req: Request, res: Response) => {
+  const endpoint = String(req.body?.endpoint || '').trim();
+  const eventId = typeof req.body?.eventId === 'string' ? req.body.eventId.trim() : undefined;
+  const alertId = typeof req.body?.alertId === 'string' ? req.body.alertId.trim() : undefined;
+  if (!endpoint || (!eventId && !alertId)) {
+    res.status(400).json({ error: 'Missing endpoint or alert identifier' });
+    return;
+  }
+  try {
+    const parsedUrl = new URL(endpoint);
+    if (parsedUrl.protocol !== 'https:') {
+      res.status(400).json({ error: 'Invalid subscription endpoint protocol' });
+      return;
+    }
+    const removed = await removeEventAlert({
+      subscriptionId: hashSubscriptionId(endpoint),
+      eventId,
+      alertId,
+    });
+    res.json({ removed });
+  } catch {
+    res.status(400).json({ error: 'Invalid subscription endpoint' });
+  }
+});
+
+apiRouter.post('/alerts/test', async (req: Request, res: Response) => {
+  const subscription = validatePushSubscription(req.body?.subscription);
+  if (!subscription) {
+    res.status(400).json({ error: 'Valid HTTPS PushSubscription is required' });
+    return;
+  }
+  const eventTitle = typeof req.body?.title === 'string' ? req.body.title.trim().slice(0, 140) : undefined;
+  const country = typeof req.body?.country === 'string' ? req.body.country.trim().toUpperCase().slice(0, 8) : undefined;
+  const minutesBefore = Number.isFinite(Number(req.body?.minutesBefore))
+    ? Math.max(0, Math.min(1440, Math.round(Number(req.body?.minutesBefore))))
+    : 30;
+
+  try {
+    await sendTestPushNotification(subscription, eventTitle, country, minutesBefore);
+    res.json({ sent: true });
+  } catch (err) {
+    res.status(502).json({
+      error: err instanceof Error ? err.message : 'Push delivery failed',
+    });
+  }
+});
+
 apiRouter.get('/candles', async (req: Request, res: Response) => {
   const symbol = String(req.query.symbol || '').toUpperCase().trim();
   const timeframe = String(req.query.timeframe || 'H1').toUpperCase().trim() as Timeframe;
@@ -1526,11 +1683,14 @@ apiRouter.post('/analysis', async (req: Request, res: Response) => {
   const symbol = String(req.body?.symbol || '').toUpperCase().trim();
   const timeframe = String(req.body?.timeframe || 'H1').toUpperCase().trim() as Timeframe;
   const rawStyle = String(req.body?.tradingStyle || 'DAY TRADING').toUpperCase().trim();
-  const tradingStyle = TRADING_STYLES.includes(rawStyle as (typeof TRADING_STYLES)[number])
-    ? rawStyle
+  const tradingStyle: TradingStyle = TRADING_STYLES.includes(rawStyle as TradingStyle)
+    ? (rawStyle as TradingStyle)
     : 'DAY TRADING';
+  const styleProfile = TRADING_STYLE_PROFILES[tradingStyle];
   const rawRr = Number(req.body?.riskRewardTarget);
-  const targetRiskReward = Number.isFinite(rawRr) ? Math.max(1, Math.min(5, Number(rawRr.toFixed(1)))) : 2.0;
+  const targetRiskReward = Number.isFinite(rawRr)
+    ? Math.max(1, Math.min(5, Number(rawRr.toFixed(1))))
+    : styleProfile.tp2R;
   const rawStrategies = Array.isArray(req.body?.selectedStrategies) ? req.body.selectedStrategies : [];
   const selectedStrategies: string[] = rawStrategies
     .filter((s: unknown): s is string => typeof s === 'string' && ALL_STRATEGIES.includes(s))
@@ -1617,6 +1777,14 @@ apiRouter.post('/analysis', async (req: Request, res: Response) => {
       c: Number(c.close.toFixed(instrument.decimals)),
     }));
 
+    const styleBand = computeStyleRiskBand(
+      tradingStyle,
+      timeframe,
+      tech.atr14,
+      primaryData.price ?? recentCandles[recentCandles.length - 1]?.c ?? 1
+    );
+    const fmtBound = (n: number) => Number(n.toFixed(instrument.decimals));
+
     const analysisInput = JSON.stringify({
       symbol,
       chartContext,
@@ -1625,7 +1793,16 @@ apiRouter.post('/analysis', async (req: Request, res: Response) => {
       timeframe,
       higherTimeframe,
       tradingStyle,
-      targetRiskRewardRatio: `1:${targetRiskReward.toFixed(1)}`,
+      styleRiskProfile: {
+        style: tradingStyle,
+        anchorTimeframe: styleProfile.anchorTimeframe,
+        holdHorizon: styleProfile.holdHorizon,
+        stopLossDistanceRange: `${fmtBound(styleBand.minSlDistance)} to ${fmtBound(styleBand.maxSlDistance)} (target ~${fmtBound(styleBand.targetSlDistance)})`,
+        tp1MultiplierR: styleProfile.tp1R,
+        tp2MultiplierR: styleProfile.tp2R,
+        tp3MultiplierR: styleProfile.tp3R,
+      },
+      targetRiskRewardRatio: `1:${styleProfile.tp2R.toFixed(1)}`,
       selectedStrategies: activeStrategies,
       dataSource: primaryData.source,
       currentPrice: primaryData.price,
@@ -1667,8 +1844,11 @@ You are scanning the active ${chartContext}.
 Analyze ONLY the supplied real OHLC candles and computed technical indicators representing that TradingView chart. Never invent prices or news.
 
 ACTIVE TRADER PROFILE:
-- Trading Style: ${tradingStyle}
-- Preferred Minimum Risk:Reward Ratio (to TP2): 1:${targetRiskReward.toFixed(1)}
+- Trading Style: ${tradingStyle} (${styleProfile.holdHorizon})
+- Style Anchor Timeframe: ${styleProfile.anchorTimeframe}
+- Style Stop-Loss Distance Band: ${fmtBound(styleBand.minSlDistance)} to ${fmtBound(styleBand.maxSlDistance)} price units (target ~${fmtBound(styleBand.targetSlDistance)})
+- Style Take-Profit Multipliers: TP1 = ${styleProfile.tp1R.toFixed(1)}R, TP2 = ${styleProfile.tp2R.toFixed(1)}R, TP3 = ${styleProfile.tp3R.toFixed(1)}R
+- Style Guidance: ${styleProfile.guidance}
 - Active Strategies to evaluate explicitly: ${activeStrategies.join(', ')}
 
 STRICT DECISION RULES:
@@ -1680,15 +1860,13 @@ STRICT DECISION RULES:
    - Price action, EMAs, RSI, and MACD are genuinely flat/conflicted with no directional edge, OR
    - Real market data is insufficient.
 5. For "BUY":
-   - If price is near a pullback/support zone, place entryPrice near currentPrice (or a clear limit/retest level close to currentPrice).
-   - stopLoss MUST be strictly below entryPrice (placed near recent support / ATR invalidation).
-   - tp1 < tp2 < tp3 and all strictly above entryPrice.
-   - Aim for TP2 at least 1:${targetRiskReward.toFixed(1)} risk-to-reward when structure allows.
+   - Place entryPrice near currentPrice (or a clear limit/retest level close to currentPrice).
+   - stopLoss MUST be strictly below entryPrice and sized strictly for ${tradingStyle} (~${fmtBound(styleBand.minSlDistance)} to ${fmtBound(styleBand.maxSlDistance)} below entryPrice — do NOT use ${tradingStyle === 'SCALPING' ? 'Day Trading or Swing' : 'another style\'s'} stop distances).
+   - tp1 < tp2 < tp3 and all strictly above entryPrice matching ${tradingStyle} targets (~${styleProfile.tp1R.toFixed(1)}R / ${styleProfile.tp2R.toFixed(1)}R / ${styleProfile.tp3R.toFixed(1)}R).
 6. For "SELL":
-   - If price is near a pullback/resistance zone, place entryPrice near currentPrice (or a clear limit/retest level close to currentPrice).
-   - stopLoss MUST be strictly above entryPrice (placed near recent resistance / ATR invalidation).
-   - tp1 > tp2 > tp3 and all strictly below entryPrice.
-   - Aim for TP2 at least 1:${targetRiskReward.toFixed(1)} risk-to-reward when structure allows.
+   - Place entryPrice near currentPrice (or a clear limit/retest level close to currentPrice).
+   - stopLoss MUST be strictly above entryPrice and sized strictly for ${tradingStyle} (~${fmtBound(styleBand.minSlDistance)} to ${fmtBound(styleBand.maxSlDistance)} above entryPrice — do NOT use ${tradingStyle === 'SCALPING' ? 'Day Trading or Swing' : 'another style\'s'} stop distances).
+   - tp1 > tp2 > tp3 and all strictly below entryPrice matching ${tradingStyle} targets (~${styleProfile.tp1R.toFixed(1)}R / ${styleProfile.tp2R.toFixed(1)}R / ${styleProfile.tp3R.toFixed(1)}R).
 7. For "WAIT":
    - Set entryPrice to currentPrice, and set stopLoss, tp1, tp2, tp3 to 0, riskRewardRatio to "—".
 8. Round all prices to ${instrument.decimals} decimals.
@@ -1739,6 +1917,27 @@ STRICT DECISION RULES:
     }
 
     const round = (n: number) => Number(n.toFixed(instrument.decimals));
+    const calibrated = calibrateLevelsForStyle({
+      style: tradingStyle,
+      timeframe,
+      decision,
+      entryPrice: round(entryPrice),
+      rawStopLoss: stopLoss,
+      rawTp1: tp1,
+      rawTp2: tp2,
+      rawTp3: tp3,
+      atr14: tech.atr14,
+      decimals: instrument.decimals,
+    });
+
+    if (decision !== 'WAIT') {
+      stopLoss = calibrated.stopLoss;
+      tp1 = calibrated.tp1;
+      tp2 = calibrated.tp2;
+      tp3 = calibrated.tp3;
+      riskRewardRatio = calibrated.riskRewardRatio;
+    }
+
     const responsePayload: TradeAnalysisResult = {
       pair: symbol,
       timeframe,
@@ -1746,10 +1945,10 @@ STRICT DECISION RULES:
       decision,
       currentPrice: primaryData.price,
       entryPrice: round(entryPrice),
-      stopLoss: decision === 'WAIT' ? 0 : round(stopLoss),
-      tp1: decision === 'WAIT' ? 0 : round(tp1),
-      tp2: decision === 'WAIT' ? 0 : round(tp2),
-      tp3: decision === 'WAIT' ? 0 : round(tp3),
+      stopLoss: decision === 'WAIT' ? 0 : stopLoss,
+      tp1: decision === 'WAIT' ? 0 : tp1,
+      tp2: decision === 'WAIT' ? 0 : tp2,
+      tp3: decision === 'WAIT' ? 0 : tp3,
       riskRewardRatio,
       confidenceScore: Math.max(0, Math.min(100, Math.round(Number(parsed.confidenceScore) || 0))),
       higherTimeframeTrend: parsed.higherTimeframeTrend,
@@ -1770,7 +1969,7 @@ STRICT DECISION RULES:
       dataStatus: 'SUFFICIENT',
       dataSource: primaryData.source,
       tradingStyle,
-      targetRiskReward,
+      targetRiskReward: styleProfile.tp2R,
       appliedStrategies: activeStrategies,
       analyzedAt: new Date().toISOString(),
       disclaimer,
