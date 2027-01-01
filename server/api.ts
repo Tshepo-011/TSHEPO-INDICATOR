@@ -7,6 +7,7 @@ import { GoogleGenAI } from '@google/genai';
 import {
   INSTRUMENTS,
   INSTRUMENT_MAP,
+  TRADINGVIEW_SYMBOL_MAP,
   TIMEFRAMES,
   getHigherTimeframe,
   type Candle,
@@ -348,7 +349,7 @@ interface CacheEntry<T> {
 const quotesCache: { entry: CacheEntry<QuoteData[]> | null } = { entry: null };
 const candleCache = new Map<string, CacheEntry<ChartResponse>>();
 
-const QUOTES_TTL_MS = 10_000;
+const QUOTES_TTL_MS = 900;
 const CANDLE_TTL_MS = 20_000;
 
 // ---- Timeframe Mapping ----
@@ -1397,28 +1398,206 @@ apiRouter.delete('/mt5/connection', requireFirebaseAuth, (_req: AuthedRequest, r
   res.json({ ok: true, message: 'No broker credentials are stored.' });
 });
 
+// ---- TradingView Exact-Match Live Quote Feed ----
+interface TradingViewQuoteRow {
+  price: number;
+  bid: number | null;
+  ask: number | null;
+  high24h: number | null;
+  low24h: number | null;
+  previousClose: number | null;
+  change: number | null;
+  changePercent: number | null;
+  volume: number | null;
+  updateMode: string;
+}
+
+async function fetchTradingViewQuotes(
+  instruments: MarketInstrument[]
+): Promise<Map<string, TradingViewQuoteRow>> {
+  const resultMap = new Map<string, TradingViewQuoteRow>();
+  const tickerToSymbol = new Map<string, string>();
+  const tickers: string[] = [];
+
+  for (const inst of instruments) {
+    const tvTicker = TRADINGVIEW_SYMBOL_MAP[inst.symbol];
+    if (tvTicker) {
+      tickerToSymbol.set(tvTicker, inst.symbol);
+      tickers.push(tvTicker);
+    }
+  }
+  if (tickers.length === 0) return resultMap;
+
+  const res = await fetch('https://scanner.tradingview.com/global/scan', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: 'https://www.tradingview.com',
+      Referer: 'https://www.tradingview.com/',
+      'User-Agent': 'Mozilla/5.0 (compatible; TshepoIndicator/1.0)',
+    },
+    body: JSON.stringify({
+      symbols: { tickers, query: { types: [] } },
+      columns: ['name', 'close', 'bid', 'ask', 'high', 'low', 'open', 'change', 'change_abs', 'volume', 'update_mode'],
+    }),
+    signal: AbortSignal.timeout(2500),
+  });
+
+  if (!res.ok) {
+    throw new Error(`TradingView scanner HTTP ${res.status}`);
+  }
+
+  const json = (await res.json()) as {
+    data?: Array<{ s?: string; d?: Array<string | number | null> }>;
+  };
+
+  for (const row of json?.data ?? []) {
+    const symbol = row.s ? tickerToSymbol.get(row.s) : undefined;
+    const cols = row.d;
+    if (!symbol || !Array.isArray(cols)) continue;
+
+    const closeVal = typeof cols[1] === 'number' && Number.isFinite(cols[1]) ? cols[1] : null;
+    const bidVal = typeof cols[2] === 'number' && Number.isFinite(cols[2]) ? cols[2] : null;
+    const askVal = typeof cols[3] === 'number' && Number.isFinite(cols[3]) ? cols[3] : null;
+    const highVal = typeof cols[4] === 'number' && Number.isFinite(cols[4]) ? cols[4] : null;
+    const lowVal = typeof cols[5] === 'number' && Number.isFinite(cols[5]) ? cols[5] : null;
+    const changePctVal = typeof cols[7] === 'number' && Number.isFinite(cols[7]) ? cols[7] : null;
+    const changeAbsVal = typeof cols[8] === 'number' && Number.isFinite(cols[8]) ? cols[8] : null;
+    const volVal = typeof cols[9] === 'number' && Number.isFinite(cols[9]) ? cols[9] : null;
+    const updateMode = typeof cols[10] === 'string' ? cols[10] : 'streaming';
+
+    const price = closeVal ?? bidVal ?? askVal;
+    if (price === null || price <= 0) continue;
+
+    const previousClose = changeAbsVal !== null ? price - changeAbsVal : null;
+    resultMap.set(symbol, {
+      price,
+      bid: bidVal,
+      ask: askVal,
+      high24h: highVal,
+      low24h: lowVal,
+      previousClose,
+      change: changeAbsVal,
+      changePercent: changePctVal,
+      volume: volVal,
+      updateMode,
+    });
+  }
+
+  return resultMap;
+}
+
 apiRouter.get('/quotes', async (_req: Request, res: Response) => {
   try {
-    res.setHeader('Cache-Control', 'public, s-maxage=10, stale-while-revalidate=20');
+    res.setHeader('Cache-Control', 'no-store');
     if (quotesCache.entry && quotesCache.entry.expiresAt > Date.now()) {
       res.json({
         quotes: quotesCache.entry.data,
-        provider: TWELVE_DATA_API_KEY ? 'Twelve Data / Public Feed' : 'Yahoo Finance / Coinbase Exchange',
+        provider: 'TradingView Live / Coinbase Exchange',
+        connectionStatus: quotesCache.entry.data.some((q) => q.status === 'LIVE' || q.status === 'DELAYED')
+          ? 'CONNECTED'
+          : 'DISCONNECTED',
         updatedAt: new Date().toISOString(),
         cached: true,
       });
       return;
     }
 
-    const results = await Promise.all(INSTRUMENTS.map((inst) => getQuoteForInstrument(inst)));
+    const nowIso = new Date().toISOString();
+    const cryptoInsts = INSTRUMENTS.filter((i) => Boolean(i.coinbaseProduct));
+
+    const [tvResult, ...cbResults] = await Promise.allSettled([
+      fetchTradingViewQuotes(INSTRUMENTS),
+      ...cryptoInsts.map((inst) => fetchCoinbaseTicker(inst.coinbaseProduct!)),
+    ]);
+
+    const tvMap = tvResult.status === 'fulfilled' ? tvResult.value : new Map<string, TradingViewQuoteRow>();
+    const cbMap = new Map<string, Awaited<ReturnType<typeof fetchCoinbaseTicker>>>();
+    cryptoInsts.forEach((inst, idx) => {
+      const r = cbResults[idx];
+      if (r && r.status === 'fulfilled' && r.value.price !== null) {
+        cbMap.set(inst.symbol, r.value);
+      }
+    });
+
+    const prevMap = new Map<string, QuoteData>(
+      (quotesCache.entry?.data ?? []).map((q) => [q.symbol, q])
+    );
+
+    const results: QuoteData[] = await Promise.all(
+      INSTRUMENTS.map(async (inst) => {
+        const tvRow = tvMap.get(inst.symbol);
+        const cbRow = cbMap.get(inst.symbol);
+        const tvTicker = TRADINGVIEW_SYMBOL_MAP[inst.symbol];
+
+        if (cbRow && cbRow.price !== null) {
+          const prevClose = tvRow?.previousClose ?? prevMap.get(inst.symbol)?.previousClose ?? null;
+          const change = prevClose !== null && prevClose > 0 ? cbRow.price - prevClose : tvRow?.change ?? null;
+          const changePercent =
+            prevClose !== null && prevClose > 0
+              ? ((cbRow.price - prevClose) / prevClose) * 100
+              : tvRow?.changePercent ?? null;
+          const q: QuoteData = {
+            symbol: inst.symbol,
+            name: inst.name,
+            category: inst.category,
+            decimals: inst.decimals,
+            price: cbRow.price,
+            bid: cbRow.bid,
+            ask: cbRow.ask,
+            previousClose: prevClose,
+            change,
+            changePercent,
+            high24h: tvRow?.high24h ?? prevMap.get(inst.symbol)?.high24h ?? null,
+            low24h: tvRow?.low24h ?? prevMap.get(inst.symbol)?.low24h ?? null,
+            volume: cbRow.volume ?? tvRow?.volume ?? null,
+            source: `Coinbase (${tvTicker || inst.symbol})`,
+            status: 'LIVE',
+            updatedAt: nowIso,
+          };
+          singleQuoteCache.set(inst.symbol, { data: q, expiresAt: Date.now() + SINGLE_QUOTE_TTL_MS });
+          return q;
+        }
+
+        if (tvRow) {
+          const q: QuoteData = {
+            symbol: inst.symbol,
+            name: inst.name,
+            category: inst.category,
+            decimals: inst.decimals,
+            price: tvRow.price,
+            bid: tvRow.bid,
+            ask: tvRow.ask,
+            previousClose: tvRow.previousClose,
+            change: tvRow.change,
+            changePercent: tvRow.changePercent,
+            high24h: tvRow.high24h,
+            low24h: tvRow.low24h,
+            volume: tvRow.volume,
+            source: `TradingView (${tvTicker || inst.symbol})`,
+            status: tvRow.updateMode === 'delayed_streaming_900' ? 'DELAYED' : 'LIVE',
+            updatedAt: nowIso,
+          };
+          singleQuoteCache.set(inst.symbol, { data: q, expiresAt: Date.now() + SINGLE_QUOTE_TTL_MS });
+          return q;
+        }
+
+        const cachedPrev = prevMap.get(inst.symbol);
+        if (cachedPrev && cachedPrev.price !== null) {
+          return cachedPrev;
+        }
+        return await getQuoteForInstrument(inst);
+      })
+    );
+
     quotesCache.entry = { data: results, expiresAt: Date.now() + QUOTES_TTL_MS };
 
     const anyLive = results.some((q) => q.status === 'LIVE' || q.status === 'DELAYED');
     res.json({
       quotes: results,
-      provider: TWELVE_DATA_API_KEY ? 'Twelve Data / Public Feed' : 'Yahoo Finance / Coinbase Exchange',
+      provider: 'TradingView Live / Coinbase Exchange',
       connectionStatus: anyLive ? 'CONNECTED' : 'DISCONNECTED',
-      updatedAt: new Date().toISOString(),
+      updatedAt: nowIso,
       cached: false,
     });
   } catch (err) {
@@ -1430,7 +1609,7 @@ apiRouter.get('/quotes', async (_req: Request, res: Response) => {
   }
 });
 
-// Fast single-symbol live quote endpoint (900ms cache) for 1-second Entry/SL/TP sync
+// Fast single-symbol live quote endpoint (900ms cache) synced directly to TradingView ticker
 const singleQuoteCache = new Map<string, CacheEntry<QuoteData>>();
 const SINGLE_QUOTE_TTL_MS = 900;
 
@@ -1441,7 +1620,9 @@ async function getFreshSingleQuote(instrument: MarketInstrument): Promise<QuoteD
   }
 
   const nowIso = new Date().toISOString();
-  const prevQuote = quotesCache.entry?.data.find((q) => q.symbol === instrument.symbol) ?? null;
+  const tvTicker = TRADINGVIEW_SYMBOL_MAP[instrument.symbol];
+  const prevQuote =
+    cached?.data ?? quotesCache.entry?.data.find((q) => q.symbol === instrument.symbol) ?? null;
 
   try {
     let price: number | null = null;
@@ -1451,9 +1632,12 @@ async function getFreshSingleQuote(instrument: MarketInstrument): Promise<QuoteD
     let high24h: number | null = prevQuote?.high24h ?? null;
     let low24h: number | null = prevQuote?.low24h ?? null;
     let volume: number | null = prevQuote?.volume ?? null;
-    let source = prevQuote?.source || 'Yahoo Finance';
+    let change: number | null = prevQuote?.change ?? null;
+    let changePercent: number | null = prevQuote?.changePercent ?? null;
+    let source = prevQuote?.source || `TradingView (${tvTicker || instrument.symbol})`;
     let status: QuoteData['status'] = 'LIVE';
 
+    // 1. Crypto: Coinbase Exchange direct ticker matches COINBASE:BTCUSD / COINBASE:ETHUSD to the penny
     if (instrument.coinbaseProduct) {
       const cb = await fetchCoinbaseTicker(instrument.coinbaseProduct);
       if (cb.price !== null) {
@@ -1461,10 +1645,40 @@ async function getFreshSingleQuote(instrument: MarketInstrument): Promise<QuoteD
         bid = cb.bid;
         ask = cb.ask;
         if (cb.volume !== null) volume = cb.volume;
-        source = 'Coinbase Exchange';
+        source = `Coinbase (${tvTicker || instrument.symbol})`;
         status = 'LIVE';
+        if (previousClose !== null && previousClose > 0) {
+          change = price - previousClose;
+          changePercent = ((price - previousClose) / previousClose) * 100;
+        }
       }
-    } else if (TWELVE_DATA_API_KEY) {
+    }
+
+    // 2. Exact TradingView Scanner price for FX, Metals (OANDA:XAUUSD / XAGUSD), Indices (PEPPERSTONE:NAS100 / OANDA:US30USD)
+    if (price === null && tvTicker) {
+      try {
+        const tvMap = await fetchTradingViewQuotes([instrument]);
+        const tvRow = tvMap.get(instrument.symbol);
+        if (tvRow) {
+          price = tvRow.price;
+          bid = tvRow.bid;
+          ask = tvRow.ask;
+          previousClose = tvRow.previousClose ?? previousClose;
+          high24h = tvRow.high24h ?? high24h;
+          low24h = tvRow.low24h ?? low24h;
+          volume = tvRow.volume ?? volume;
+          change = tvRow.change ?? change;
+          changePercent = tvRow.changePercent ?? changePercent;
+          source = `TradingView (${tvTicker})`;
+          status = tvRow.updateMode === 'delayed_streaming_900' ? 'DELAYED' : 'LIVE';
+        }
+      } catch {
+        // Fall back to Twelve Data / Yahoo below if TradingView scanner is momentarily unreachable
+      }
+    }
+
+    // 3. Fallback: Twelve Data / Yahoo Finance
+    if (price === null && TWELVE_DATA_API_KEY) {
       try {
         const res = await fetch(
           `https://api.twelvedata.com/price?symbol=${encodeURIComponent(
@@ -1480,80 +1694,13 @@ async function getFreshSingleQuote(instrument: MarketInstrument): Promise<QuoteD
           status = 'LIVE';
         }
       } catch {
-        // Fall through to Yahoo 1m live chart meta
-      }
-    }
-
-    if (price === null) {
-      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
-        instrument.yahooSymbol
-      )}?interval=1m&range=1d&includePrePost=true&_t=${Date.now()}`;
-      const res = await fetch(url, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (compatible; TshepoIndicator/1.0)',
-          Accept: 'application/json',
-        },
-        signal: AbortSignal.timeout(2500),
-      });
-      if (res.ok) {
-        const json = (await res.json()) as {
-          chart?: {
-            result?: Array<{
-              meta?: {
-                regularMarketPrice?: number;
-                chartPreviousClose?: number;
-                previousClose?: number;
-                regularMarketDayHigh?: number;
-                regularMarketDayLow?: number;
-                regularMarketVolume?: number;
-                marketState?: string;
-              };
-              indicators?: { quote?: Array<{ close?: Array<number | null> }> };
-            }>;
-          };
-        };
-        const result = json?.chart?.result?.[0];
-        const meta = result?.meta;
-        const closes = result?.indicators?.quote?.[0]?.close ?? [];
-        const lastClose = [...closes].reverse().find((v): v is number => typeof v === 'number' && Number.isFinite(v));
-
-        if (typeof meta?.regularMarketPrice === 'number' && Number.isFinite(meta.regularMarketPrice)) {
-          price = meta.regularMarketPrice;
-        } else if (lastClose !== undefined) {
-          price = lastClose;
-        }
-
-        if (typeof meta?.chartPreviousClose === 'number' && Number.isFinite(meta.chartPreviousClose)) {
-          previousClose = meta.chartPreviousClose;
-        } else if (typeof meta?.previousClose === 'number' && Number.isFinite(meta.previousClose)) {
-          previousClose = meta.previousClose;
-        }
-        if (typeof meta?.regularMarketDayHigh === 'number' && Number.isFinite(meta.regularMarketDayHigh)) {
-          high24h = meta.regularMarketDayHigh;
-        }
-        if (typeof meta?.regularMarketDayLow === 'number' && Number.isFinite(meta.regularMarketDayLow)) {
-          low24h = meta.regularMarketDayLow;
-        }
-        if (typeof meta?.regularMarketVolume === 'number' && Number.isFinite(meta.regularMarketVolume)) {
-          volume = meta.regularMarketVolume;
-        }
-        source = 'Yahoo Finance';
-        status =
-          meta?.marketState === 'REGULAR' ||
-          instrument.category === 'MAJOR FX' ||
-          instrument.category === 'CROSSES'
-            ? 'LIVE'
-            : 'DELAYED';
+        // Fall through
       }
     }
 
     if (price === null) {
       return await getQuoteForInstrument(instrument);
     }
-
-    const change = previousClose !== null && previousClose > 0 ? price - previousClose : null;
-    const changePercent =
-      previousClose !== null && previousClose > 0 ? ((price - previousClose) / previousClose) * 100 : null;
 
     const fresh: QuoteData = {
       symbol: instrument.symbol,
@@ -1564,8 +1711,18 @@ async function getFreshSingleQuote(instrument: MarketInstrument): Promise<QuoteD
       bid,
       ask,
       previousClose,
-      change,
-      changePercent,
+      change:
+        change !== null
+          ? change
+          : previousClose !== null && previousClose > 0
+            ? price - previousClose
+            : null,
+      changePercent:
+        changePercent !== null
+          ? changePercent
+          : previousClose !== null && previousClose > 0
+            ? ((price - previousClose) / previousClose) * 100
+            : null,
       high24h,
       low24h,
       volume,

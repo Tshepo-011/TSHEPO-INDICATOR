@@ -183,10 +183,13 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  const fetchQuotes = useCallback(async () => {
-    setQuotesLoading(true);
+  const quotesInFlightRef = useRef(false);
+  const fetchQuotes = useCallback(async (silent = false) => {
+    if (quotesInFlightRef.current) return;
+    quotesInFlightRef.current = true;
+    if (!silent) setQuotesLoading(true);
     try {
-      const res = await fetch('/api/quotes');
+      const res = await fetch('/api/quotes', { cache: 'no-store' });
       const contentType = res.headers.get('content-type') || '';
       if (!res.ok || !contentType.includes('application/json')) {
         setConnectionStatus('DISCONNECTED');
@@ -198,7 +201,7 @@ export default function App() {
         return;
       }
       setQuotes(data.quotes);
-      setProvider(data.provider || 'Real Market Feed');
+      setProvider(data.provider || 'TradingView Live / Coinbase Exchange');
       setLastUpdated(data.updatedAt || new Date().toISOString());
       const anyLive = data.quotes.some(
         (q: QuoteData) => q.status === 'LIVE' || q.status === 'DELAYED'
@@ -207,16 +210,19 @@ export default function App() {
     } catch {
       setConnectionStatus('DISCONNECTED');
     } finally {
-      setQuotesLoading(false);
+      quotesInFlightRef.current = false;
+      if (!silent) setQuotesLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    fetchQuotes();
-    const intervalMs = Math.max(10, prefs.refreshIntervalSec) * 1000;
-    const id = window.setInterval(fetchQuotes, intervalMs);
+    void fetchQuotes(false);
+    const id = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void fetchQuotes(true);
+    }, 1000);
     return () => window.clearInterval(id);
-  }, [fetchQuotes, prefs.refreshIntervalSec]);
+  }, [fetchQuotes]);
 
   const activeQuote = useMemo(
     () => quotes.find((q) => q.symbol === selectedSymbol),

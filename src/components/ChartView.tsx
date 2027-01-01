@@ -11,6 +11,7 @@ import {
 import {
   INSTRUMENT_MAP,
   INSTRUMENTS,
+  TRADINGVIEW_SYMBOL_MAP,
   TIMEFRAMES,
   formatPrice,
   type ChartResponse,
@@ -39,27 +40,6 @@ interface ChartViewProps {
   onSignIn: () => void;
   onOpenTrade: () => void;
 }
-
-const TRADINGVIEW_SYMBOL_MAP: Record<string, string> = {
-  EURUSD: 'FX:EURUSD',
-  GBPUSD: 'FX:GBPUSD',
-  USDJPY: 'FX:USDJPY',
-  USDCHF: 'FX:USDCHF',
-  AUDUSD: 'FX:AUDUSD',
-  USDCAD: 'FX:USDCAD',
-  NZDUSD: 'FX:NZDUSD',
-  EURJPY: 'FX:EURJPY',
-  GBPJPY: 'FX:GBPJPY',
-  EURZAR: 'FX:EURZAR',
-  USDZAR: 'FX:USDZAR',
-  GBPZAR: 'FX:GBPZAR',
-  XAUUSD: 'OANDA:XAUUSD',
-  XAGUSD: 'OANDA:XAGUSD',
-  NAS100: 'OANDA:NAS100USD',
-  US30: 'OANDA:US30USD',
-  BTCUSD: 'COINBASE:BTCUSD',
-  ETHUSD: 'COINBASE:ETHUSD',
-};
 
 const TRADINGVIEW_INTERVAL_MAP: Record<Timeframe, string> = {
   M1: '1',

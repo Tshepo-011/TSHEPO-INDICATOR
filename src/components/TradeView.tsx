@@ -329,13 +329,17 @@ export function TradeView({
               <span
                 className={`inline-flex items-center gap-1 text-[9px] font-bold tracking-wider ${lastSyncedAt ? 'animate-pulse' : ''}`}
                 style={{ color: lastSyncedAt ? 'var(--accent)' : 'var(--text-dim)' }}
-                title="Synced every 1 second"
+                title={
+                  effectiveQuote?.source
+                    ? `Synced every 1s with ${effectiveQuote.source}`
+                    : 'Synced every 1 second with TradingView'
+                }
               >
                 <span
                   className="w-1.5 h-1.5 rounded-full"
                   style={{ backgroundColor: lastSyncedAt ? 'var(--accent)' : 'var(--text-dim)' }}
                 />
-                1S
+                TV 1S
               </span>
             </div>
             <span

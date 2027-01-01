@@ -60,6 +60,27 @@ export const INSTRUMENT_MAP: Record<string, MarketInstrument> = Object.fromEntri
   INSTRUMENTS.map((item) => [item.symbol, item])
 );
 
+export const TRADINGVIEW_SYMBOL_MAP: Record<string, string> = {
+  EURUSD: 'FX:EURUSD',
+  GBPUSD: 'FX:GBPUSD',
+  USDJPY: 'FX:USDJPY',
+  USDCHF: 'FX:USDCHF',
+  AUDUSD: 'FX:AUDUSD',
+  USDCAD: 'FX:USDCAD',
+  NZDUSD: 'FX:NZDUSD',
+  EURJPY: 'FX:EURJPY',
+  GBPJPY: 'FX:GBPJPY',
+  EURZAR: 'OANDA:EURZAR',
+  USDZAR: 'FX:USDZAR',
+  GBPZAR: 'OANDA:GBPZAR',
+  XAUUSD: 'OANDA:XAUUSD',
+  XAGUSD: 'OANDA:XAGUSD',
+  NAS100: 'PEPPERSTONE:NAS100',
+  US30: 'OANDA:US30USD',
+  BTCUSD: 'COINBASE:BTCUSD',
+  ETHUSD: 'COINBASE:ETHUSD',
+};
+
 export const CATEGORIES: MarketCategory[] = [
   'ALL',
   'MAJOR FX',
