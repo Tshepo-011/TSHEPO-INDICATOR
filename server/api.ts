@@ -1430,6 +1430,180 @@ apiRouter.get('/quotes', async (_req: Request, res: Response) => {
   }
 });
 
+// Fast single-symbol live quote endpoint (900ms cache) for 1-second Entry/SL/TP sync
+const singleQuoteCache = new Map<string, CacheEntry<QuoteData>>();
+const SINGLE_QUOTE_TTL_MS = 900;
+
+async function getFreshSingleQuote(instrument: MarketInstrument): Promise<QuoteData> {
+  const cached = singleQuoteCache.get(instrument.symbol);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.data;
+  }
+
+  const nowIso = new Date().toISOString();
+  const prevQuote = quotesCache.entry?.data.find((q) => q.symbol === instrument.symbol) ?? null;
+
+  try {
+    let price: number | null = null;
+    let bid: number | null = prevQuote?.bid ?? null;
+    let ask: number | null = prevQuote?.ask ?? null;
+    let previousClose: number | null = prevQuote?.previousClose ?? null;
+    let high24h: number | null = prevQuote?.high24h ?? null;
+    let low24h: number | null = prevQuote?.low24h ?? null;
+    let volume: number | null = prevQuote?.volume ?? null;
+    let source = prevQuote?.source || 'Yahoo Finance';
+    let status: QuoteData['status'] = 'LIVE';
+
+    if (instrument.coinbaseProduct) {
+      const cb = await fetchCoinbaseTicker(instrument.coinbaseProduct);
+      if (cb.price !== null) {
+        price = cb.price;
+        bid = cb.bid;
+        ask = cb.ask;
+        if (cb.volume !== null) volume = cb.volume;
+        source = 'Coinbase Exchange';
+        status = 'LIVE';
+      }
+    } else if (TWELVE_DATA_API_KEY) {
+      try {
+        const res = await fetch(
+          `https://api.twelvedata.com/price?symbol=${encodeURIComponent(
+            instrument.twelveDataSymbol
+          )}&apikey=${encodeURIComponent(TWELVE_DATA_API_KEY)}`,
+          { signal: AbortSignal.timeout(2500) }
+        );
+        const data = (await res.json()) as { price?: string; status?: string };
+        const parsed = Number(data?.price);
+        if (res.ok && data?.status !== 'error' && Number.isFinite(parsed) && parsed > 0) {
+          price = parsed;
+          source = 'Twelve Data';
+          status = 'LIVE';
+        }
+      } catch {
+        // Fall through to Yahoo 1m live chart meta
+      }
+    }
+
+    if (price === null) {
+      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
+        instrument.yahooSymbol
+      )}?interval=1m&range=1d&includePrePost=true&_t=${Date.now()}`;
+      const res = await fetch(url, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; TshepoIndicator/1.0)',
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(2500),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as {
+          chart?: {
+            result?: Array<{
+              meta?: {
+                regularMarketPrice?: number;
+                chartPreviousClose?: number;
+                previousClose?: number;
+                regularMarketDayHigh?: number;
+                regularMarketDayLow?: number;
+                regularMarketVolume?: number;
+                marketState?: string;
+              };
+              indicators?: { quote?: Array<{ close?: Array<number | null> }> };
+            }>;
+          };
+        };
+        const result = json?.chart?.result?.[0];
+        const meta = result?.meta;
+        const closes = result?.indicators?.quote?.[0]?.close ?? [];
+        const lastClose = [...closes].reverse().find((v): v is number => typeof v === 'number' && Number.isFinite(v));
+
+        if (typeof meta?.regularMarketPrice === 'number' && Number.isFinite(meta.regularMarketPrice)) {
+          price = meta.regularMarketPrice;
+        } else if (lastClose !== undefined) {
+          price = lastClose;
+        }
+
+        if (typeof meta?.chartPreviousClose === 'number' && Number.isFinite(meta.chartPreviousClose)) {
+          previousClose = meta.chartPreviousClose;
+        } else if (typeof meta?.previousClose === 'number' && Number.isFinite(meta.previousClose)) {
+          previousClose = meta.previousClose;
+        }
+        if (typeof meta?.regularMarketDayHigh === 'number' && Number.isFinite(meta.regularMarketDayHigh)) {
+          high24h = meta.regularMarketDayHigh;
+        }
+        if (typeof meta?.regularMarketDayLow === 'number' && Number.isFinite(meta.regularMarketDayLow)) {
+          low24h = meta.regularMarketDayLow;
+        }
+        if (typeof meta?.regularMarketVolume === 'number' && Number.isFinite(meta.regularMarketVolume)) {
+          volume = meta.regularMarketVolume;
+        }
+        source = 'Yahoo Finance';
+        status =
+          meta?.marketState === 'REGULAR' ||
+          instrument.category === 'MAJOR FX' ||
+          instrument.category === 'CROSSES'
+            ? 'LIVE'
+            : 'DELAYED';
+      }
+    }
+
+    if (price === null) {
+      return await getQuoteForInstrument(instrument);
+    }
+
+    const change = previousClose !== null && previousClose > 0 ? price - previousClose : null;
+    const changePercent =
+      previousClose !== null && previousClose > 0 ? ((price - previousClose) / previousClose) * 100 : null;
+
+    const fresh: QuoteData = {
+      symbol: instrument.symbol,
+      name: instrument.name,
+      category: instrument.category,
+      decimals: instrument.decimals,
+      price,
+      bid,
+      ask,
+      previousClose,
+      change,
+      changePercent,
+      high24h,
+      low24h,
+      volume,
+      source,
+      status,
+      updatedAt: nowIso,
+    };
+
+    singleQuoteCache.set(instrument.symbol, {
+      data: fresh,
+      expiresAt: Date.now() + SINGLE_QUOTE_TTL_MS,
+    });
+
+    if (quotesCache.entry) {
+      quotesCache.entry.data = quotesCache.entry.data.map((q) =>
+        q.symbol === instrument.symbol ? fresh : q
+      );
+    }
+
+    return fresh;
+  } catch {
+    if (prevQuote && prevQuote.price !== null) return prevQuote;
+    return await getQuoteForInstrument(instrument);
+  }
+}
+
+apiRouter.get('/quote', async (req: Request, res: Response) => {
+  const symbol = String(req.query.symbol || '').toUpperCase().trim();
+  const instrument = INSTRUMENT_MAP[symbol];
+  if (!instrument) {
+    res.status(400).json({ error: `Unsupported symbol: ${symbol}` });
+    return;
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  const quote = await getFreshSingleQuote(instrument);
+  res.json({ quote, syncedAt: new Date().toISOString() });
+});
+
 interface CalendarEventItem {
   id: string;
   title: string;
@@ -1717,10 +1891,15 @@ apiRouter.post('/analysis', async (req: Request, res: Response) => {
     'Analysis only — not financial advice or broker execution. Confidence score reflects multi-factor technical confluence, NOT probability of winning.';
 
   try {
-    const [primaryData, htfData] = await Promise.all([
+    const [primaryData, htfData, liveQuote] = await Promise.all([
       getCandlesData(symbol, timeframe),
       higherTimeframe !== timeframe ? getCandlesData(symbol, higherTimeframe) : Promise.resolve(null),
+      getFreshSingleQuote(instrument).catch(() => null),
     ]);
+    const liveSpotPrice =
+      liveQuote && liveQuote.price !== null && Number.isFinite(liveQuote.price) && liveQuote.price > 0
+        ? liveQuote.price
+        : primaryData.price;
 
     if (primaryData.status === 'DATA UNAVAILABLE' || primaryData.candles.length < 30) {
       const waitPayload: TradeAnalysisResult = {
@@ -1917,6 +2096,19 @@ STRICT DECISION RULES:
     }
 
     const round = (n: number) => Number(n.toFixed(instrument.decimals));
+    // Always anchor Entry directly to the freshest live spot price so SL/TP are never stale
+    if (liveSpotPrice !== null && Number.isFinite(liveSpotPrice) && liveSpotPrice > 0) {
+      const oldEntry = entryPrice > 0 ? entryPrice : liveSpotPrice;
+      const shift = liveSpotPrice - oldEntry;
+      entryPrice = liveSpotPrice;
+      if (decision !== 'WAIT' && Math.abs(shift) > 0) {
+        if (stopLoss > 0) stopLoss += shift;
+        if (tp1 > 0) tp1 += shift;
+        if (tp2 > 0) tp2 += shift;
+        if (tp3 > 0) tp3 += shift;
+      }
+    }
+
     const calibrated = calibrateLevelsForStyle({
       style: tradingStyle,
       timeframe,
@@ -1943,7 +2135,7 @@ STRICT DECISION RULES:
       timeframe,
       higherTimeframe,
       decision,
-      currentPrice: primaryData.price,
+      currentPrice: liveSpotPrice ?? primaryData.price,
       entryPrice: round(entryPrice),
       stopLoss: decision === 'WAIT' ? 0 : stopLoss,
       tp1: decision === 'WAIT' ? 0 : tp1,

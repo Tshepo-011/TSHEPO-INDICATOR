@@ -355,13 +355,16 @@ export function ExecutionPanel({
   const totalVolume = Number((tradesCount * FIXED_LOT_SIZE).toFixed(2));
   const isBuy = analysis.decision === 'BUY';
 
+  const [confirmSnapshot, setConfirmSnapshot] = useState<{
+    entryPrice: number;
+    stopLoss: number;
+    tp1: number;
+  } | null>(null);
+
   const submissionFingerprint = [
     analysis.pair,
     analysis.timeframe,
     analysis.decision,
-    analysis.entryPrice,
-    analysis.stopLoss,
-    analysis.tp1,
     tradesCount,
     analysis.analyzedAt || '',
   ].join('|');
@@ -392,6 +395,7 @@ export function ExecutionPanel({
     idempotencyFingerprintRef.current = '';
     keyWasRejectedRef.current = false;
     setConfirmOpen(false);
+    setConfirmSnapshot(null);
     setPendingIdempotencyKey('');
     setSubmitting(false);
     setCanRetrySameKey(false);
@@ -437,10 +441,29 @@ export function ExecutionPanel({
     }
     const key = getOrCreateIdempotencyKey();
     setPendingIdempotencyKey(key);
+    setConfirmSnapshot({
+      entryPrice: analysis.entryPrice,
+      stopLoss: analysis.stopLoss,
+      tp1: analysis.tp1,
+    });
     setConfirmOpen(true);
   };
 
-  const submitCommand = async (idempotencyKey: string) => {
+  const submitCommand = async (
+    idempotencyKey: string,
+    overrideLevels?: { entryPrice: number; stopLoss: number; tp1: number }
+  ) => {
+    const activeLevels = overrideLevels ?? {
+      entryPrice: analysis.entryPrice,
+      stopLoss: analysis.stopLoss,
+      tp1: analysis.tp1,
+    };
+    const effectiveAnalysis: TradeAnalysisResult = {
+      ...analysis,
+      entryPrice: activeLevels.entryPrice,
+      stopLoss: activeLevels.stopLoss,
+      tp1: activeLevels.tp1,
+    };
     setConfirmOpen(false);
     setSubmitting(true);
     setCanRetrySameKey(false);
@@ -452,7 +475,7 @@ export function ExecutionPanel({
       message: 'Checking symbol, direction, price geometry, trade count (1–10), and expiry...',
     });
 
-    const validation = validateSignalForDryRun(analysis, tradesCount);
+    const validation = validateSignalForDryRun(effectiveAnalysis, tradesCount);
     if (!validation.ok) {
       keyWasRejectedRef.current = true;
       setExecution({
@@ -504,12 +527,12 @@ export function ExecutionPanel({
     try {
       // Never send lotSize — the backend enforces the fixed 0.01 lot size per trade.
       const payload = {
-        symbol: analysis.pair,
-        direction: analysis.decision,
-        entry: analysis.entryPrice,
-        stopLoss: analysis.stopLoss,
-        takeProfit: analysis.tp1,
-        timeframe: analysis.timeframe,
+        symbol: effectiveAnalysis.pair,
+        direction: effectiveAnalysis.decision,
+        entry: effectiveAnalysis.entryPrice,
+        stopLoss: effectiveAnalysis.stopLoss,
+        takeProfit: effectiveAnalysis.tp1,
+        timeframe: effectiveAnalysis.timeframe,
         numberOfTrades: tradesCount,
         idempotencyKey,
       };
@@ -603,7 +626,12 @@ export function ExecutionPanel({
       onRequireAuth();
       return;
     }
-    await submitCommand(pendingIdempotencyKey);
+    const levelsToSend = confirmSnapshot ?? {
+      entryPrice: analysis.entryPrice,
+      stopLoss: analysis.stopLoss,
+      tp1: analysis.tp1,
+    };
+    await submitCommand(pendingIdempotencyKey, levelsToSend);
   };
 
   const handleRetrySameRequest = async () => {
@@ -612,7 +640,7 @@ export function ExecutionPanel({
       return;
     }
     if (!idempotencyKeyRef.current) return;
-    await submitCommand(idempotencyKeyRef.current);
+    await submitCommand(idempotencyKeyRef.current, confirmSnapshot ?? undefined);
   };
 
   const statusMeta = getStatusVisual(execution.status);
@@ -907,7 +935,7 @@ export function ExecutionPanel({
               <div className="flex justify-between">
                 <span style={{ color: 'var(--text-muted)' }}>Entry / SL / TP</span>
                 <span style={{ color: 'var(--text-bright)' }}>
-                  {formatPrice(analysis.entryPrice, decimals)} / {formatPrice(analysis.stopLoss, decimals)} / {formatPrice(analysis.tp1, decimals)}
+                  {formatPrice(confirmSnapshot?.entryPrice ?? analysis.entryPrice, decimals)} / {formatPrice(confirmSnapshot?.stopLoss ?? analysis.stopLoss, decimals)} / {formatPrice(confirmSnapshot?.tp1 ?? analysis.tp1, decimals)}
                 </span>
               </div>
               <div className="flex justify-between">

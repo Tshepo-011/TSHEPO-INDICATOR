@@ -289,3 +289,57 @@ export function calibrateLevelsForStyle(params: {
     band,
   };
 }
+
+export function rebaseAnalysisToLivePrice<
+  T extends {
+    decision: SignalDirection;
+    entryPrice: number;
+    stopLoss: number;
+    tp1: number;
+    tp2: number;
+    tp3: number;
+    currentPrice: number | null;
+  },
+>(base: T, livePrice: number | null | undefined, decimals: number): T {
+  if (livePrice === null || livePrice === undefined || !Number.isFinite(livePrice) || livePrice <= 0) {
+    return base;
+  }
+
+  const round = (n: number) => Number(n.toFixed(decimals));
+  const minTick = Math.pow(10, -decimals);
+  const newEntry = round(livePrice);
+
+  if (base.decision === 'WAIT' || base.entryPrice <= 0) {
+    return {
+      ...base,
+      currentPrice: newEntry,
+      entryPrice: newEntry,
+    };
+  }
+
+  const baseEntry = base.entryPrice;
+  const isBuy = base.decision === 'BUY';
+  const sign = isBuy ? 1 : -1;
+
+  const slDist =
+    base.stopLoss > 0 ? Math.max(minTick, Math.abs(baseEntry - base.stopLoss)) : 0;
+  const tp1Dist =
+    base.tp1 > 0 ? Math.max(minTick, Math.abs(base.tp1 - baseEntry)) : 0;
+  const tp2Dist =
+    base.tp2 > 0 ? Math.max(Math.max(tp1Dist + minTick, minTick), Math.abs(base.tp2 - baseEntry)) : 0;
+  const tp3Dist =
+    base.tp3 > 0 ? Math.max(Math.max(tp2Dist + minTick, minTick), Math.abs(base.tp3 - baseEntry)) : 0;
+
+  const safeLevel = (raw: number) => round(raw > minTick ? raw : minTick);
+
+  return {
+    ...base,
+    currentPrice: newEntry,
+    entryPrice: newEntry,
+    stopLoss: slDist > 0 ? safeLevel(newEntry - sign * slDist) : 0,
+    tp1: tp1Dist > 0 ? safeLevel(newEntry + sign * tp1Dist) : 0,
+    tp2: tp2Dist > 0 ? safeLevel(newEntry + sign * tp2Dist) : 0,
+    tp3: tp3Dist > 0 ? safeLevel(newEntry + sign * tp3Dist) : 0,
+  };
+}
+

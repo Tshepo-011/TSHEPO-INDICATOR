@@ -503,6 +503,13 @@ export default function App() {
             onSignIn={handleSignIn}
             onOpenChart={() => openChartForPair(selectedSymbol)}
             onUpdatePrefs={handleUpdatePrefs}
+            onQuoteTick={(tick) => {
+              setQuotes((prev) =>
+                prev.map((q) => (q.symbol === tick.symbol ? tick : q))
+              );
+              setLastUpdated(tick.updatedAt);
+              setConnectionStatus('CONNECTED');
+            }}
             autoTrigger={autoTriggerTrade}
             onAutoTriggerConsumed={() => setAutoTriggerTrade(false)}
           />

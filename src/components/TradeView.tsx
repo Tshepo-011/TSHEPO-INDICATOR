@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart2,
@@ -22,7 +22,7 @@ import {
   type TradeAnalysisResult,
 } from '../shared/markets.ts';
 import { ALL_STRATEGIES, TRADING_STYLES, type TradingStyle } from '../shared/themes.ts';
-import { resolveAutoTradingStyle } from '../shared/styleRisk.ts';
+import { rebaseAnalysisToLivePrice, resolveAutoTradingStyle } from '../shared/styleRisk.ts';
 import type { TerminalPreferences } from '../lib/firestoreService.ts';
 import { ExecutionPanel } from './ExecutionPanel.tsx';
 
@@ -42,6 +42,7 @@ interface TradeViewProps {
   onSignIn: () => void;
   onOpenChart?: () => void;
   onUpdatePrefs?: (partial: Partial<TerminalPreferences>) => void;
+  onQuoteTick?: (quote: QuoteData) => void;
   autoTrigger?: boolean;
   onAutoTriggerConsumed?: () => void;
 }
@@ -74,6 +75,7 @@ export function TradeView({
   onSignIn,
   onOpenChart,
   onUpdatePrefs,
+  onQuoteTick,
   autoTrigger,
   onAutoTriggerConsumed,
 }: TradeViewProps) {
@@ -82,6 +84,11 @@ export function TradeView({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [styleChoice, setStyleChoice] = useState<string>(prefs.tradingStyle || 'DAY TRADING');
+  const [liveQuote, setLiveQuote] = useState<QuoteData | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
+  const pollingRef = useRef(false);
+  const onQuoteTickRef = useRef(onQuoteTick);
+  onQuoteTickRef.current = onQuoteTick;
 
   const instrument = INSTRUMENT_MAP[symbol] ?? INSTRUMENTS[0];
   const activeStrategy = prefs.selectedStrategies[0] || 'AI Strategy';
@@ -113,13 +120,72 @@ export function TradeView({
     setCopied(false);
   }, [analysis?.analyzedAt]);
 
-  const currentAnalysis =
+  // Sync live price every 1 second for active symbol (no overlapping requests)
+  useEffect(() => {
+    let active = true;
+    setLiveQuote(null);
+    setLastSyncedAt(null);
+
+    const fetchLiveTick = async () => {
+      if (!active || pollingRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      pollingRef.current = true;
+      try {
+        const res = await fetch(`/api/quote?symbol=${encodeURIComponent(symbol)}`, {
+          cache: 'no-store',
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as { quote?: QuoteData };
+        const fresh = data.quote;
+        if (active && fresh && fresh.symbol === symbol && fresh.price !== null && Number.isFinite(fresh.price)) {
+          setLiveQuote(fresh);
+          setLastSyncedAt(Date.now());
+          onQuoteTickRef.current?.(fresh);
+        }
+      } catch {
+        // Ignore transient network hiccups; keep last valid quote
+      } finally {
+        pollingRef.current = false;
+      }
+    };
+
+    void fetchLiveTick();
+    const id = window.setInterval(() => {
+      void fetchLiveTick();
+    }, 1000);
+
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [symbol]);
+
+  const effectiveQuote =
+    liveQuote && liveQuote.symbol === symbol ? liveQuote : quote;
+  const livePrice =
+    effectiveQuote?.price !== null &&
+    effectiveQuote?.price !== undefined &&
+    Number.isFinite(effectiveQuote.price) &&
+    effectiveQuote.price > 0
+      ? effectiveQuote.price
+      : null;
+
+  const baseAnalysis =
     analysis &&
     analysis.pair === symbol &&
     analysis.timeframe === timeframe &&
     (!analysis.tradingStyle || analysis.tradingStyle === effectiveStyle)
       ? analysis
       : null;
+
+  // Keep Entry, SL 1, SL 2, TP 1, TP 2, TP 3 synced every second to live price
+  const currentAnalysis = useMemo(
+    () =>
+      baseAnalysis
+        ? rebaseAnalysisToLivePrice(baseAnalysis, livePrice, instrument.decimals)
+        : null,
+    [baseAnalysis, livePrice, instrument.decimals]
+  );
 
   const isBuy = currentAnalysis?.decision === 'BUY';
   const isSell = currentAnalysis?.decision === 'SELL';
@@ -256,16 +322,27 @@ export function TradeView({
             className="rounded-xl border px-3.5 py-3 flex flex-col justify-between gap-1"
             style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border)' }}
           >
-            <span className="text-[10px] tracking-[0.12em]" style={{ color: 'var(--text-muted)' }}>
-              LIVE PRICE
-            </span>
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="text-[10px] tracking-[0.12em]" style={{ color: 'var(--text-muted)' }}>
+                LIVE PRICE
+              </span>
+              <span
+                className={`inline-flex items-center gap-1 text-[9px] font-bold tracking-wider ${lastSyncedAt ? 'animate-pulse' : ''}`}
+                style={{ color: lastSyncedAt ? 'var(--accent)' : 'var(--text-dim)' }}
+                title="Synced every 1 second"
+              >
+                <span
+                  className="w-1.5 h-1.5 rounded-full"
+                  style={{ backgroundColor: lastSyncedAt ? 'var(--accent)' : 'var(--text-dim)' }}
+                />
+                1S
+              </span>
+            </div>
             <span
               className="text-sm sm:text-base font-bold tabular-nums"
               style={{ color: 'var(--text-bright)' }}
             >
-              {quote?.price !== null && quote?.price !== undefined
-                ? formatPrice(quote.price, instrument.decimals)
-                : '—'}
+              {livePrice !== null ? formatPrice(livePrice, instrument.decimals) : '—'}
             </span>
           </div>
 
@@ -471,8 +548,18 @@ export function TradeView({
               className="rounded-xl border py-3.5 px-3 text-center space-y-1 col-span-2 sm:col-span-1"
               style={{ backgroundColor: 'var(--bg)', borderColor: 'var(--border-bright)' }}
             >
-              <div className="text-[10px] tracking-[0.12em]" style={{ color: 'var(--text-muted)' }}>
-                ENTRY
+              <div className="flex items-center justify-center gap-1.5 text-[10px] tracking-[0.12em]" style={{ color: 'var(--text-muted)' }}>
+                <span>ENTRY</span>
+                {livePrice !== null && (
+                  <span
+                    className="inline-flex items-center gap-0.5 text-[9px] font-bold"
+                    style={{ color: 'var(--accent)' }}
+                    title="Entry, SL & TP synced live every second"
+                  >
+                    <span className="w-1.5 h-1.5 rounded-full animate-pulse" style={{ backgroundColor: 'var(--accent)' }} />
+                    LIVE
+                  </span>
+                )}
               </div>
               <div
                 className="text-sm sm:text-base font-bold tabular-nums"
