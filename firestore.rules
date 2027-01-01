@@ -111,7 +111,7 @@ service cloud.firestore {
           'marketPriceAtSignal', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'pair', 'timeframe', 'direction', 'entryPrice', 'stopLoss',
+          'ownerId', 'pair', 'timeframe', 'tradingStyle', 'direction', 'entryPrice', 'stopLoss',
           'tp1', 'tp2', 'tp3', 'riskRewardRatio', 'confidenceScore',
           'higherTimeframeTrend', 'invalidationLevel', 'summary', 'status',
           'marketPriceAtSignal', 'closePrice', 'profitLoss', 'createdAt', 'updatedAt'
@@ -121,6 +121,7 @@ service cloud.firestore {
         && data.ownerId == request.auth.uid
         && isValidPair(data.pair)
         && isValidTimeframe(data.timeframe)
+        && (!('tradingStyle' in data) || isValidTradingStyle(data.tradingStyle))
         && isValidDirection(data.direction)
         && isFiniteNonNegative(data.entryPrice)
         && isFiniteNonNegative(data.stopLoss)

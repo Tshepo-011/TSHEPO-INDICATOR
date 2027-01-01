@@ -36,6 +36,7 @@ export interface SavedSignal {
   ownerId: string;
   pair: string;
   timeframe: Timeframe;
+  tradingStyle?: TradingStyle;
   direction: SignalDirection;
   entryPrice: number;
   closePrice: number;
@@ -155,6 +156,10 @@ export async function saveSignalToHistory(
 
   const pair = INSTRUMENT_MAP[analysis.pair] ? analysis.pair : 'EURUSD';
   const timeframe: Timeframe = TIMEFRAMES.includes(analysis.timeframe) ? analysis.timeframe : 'H1';
+  const tradingStyle: TradingStyle | undefined =
+    analysis.tradingStyle && TRADING_STYLES.includes(analysis.tradingStyle as TradingStyle)
+      ? (analysis.tradingStyle as TradingStyle)
+      : undefined;
   const direction: SignalDirection =
     analysis.decision === 'BUY' || analysis.decision === 'SELL' ? analysis.decision : 'WAIT';
   const status: SignalStatus = direction === 'WAIT' ? 'WAIT_LOG' : 'ACTIVE';
@@ -167,6 +172,7 @@ export async function saveSignalToHistory(
     ownerId: userId,
     pair,
     timeframe,
+    ...(tradingStyle ? { tradingStyle } : {}),
     direction,
     entryPrice: clampFiniteNonNegative(analysis.entryPrice),
     closePrice: 0,
@@ -194,6 +200,7 @@ export async function saveSignalToHistory(
       ownerId: userId,
       pair: payload.pair,
       timeframe: payload.timeframe,
+      ...(tradingStyle ? { tradingStyle } : {}),
       direction: payload.direction,
       entryPrice: payload.entryPrice,
       closePrice: 0,
@@ -239,6 +246,9 @@ export async function fetchUserSignals(userId: string): Promise<SavedSignal[]> {
           ownerId: String(data.ownerId || userId),
           pair: String(data.pair || 'EURUSD'),
           timeframe: (data.timeframe as Timeframe) || 'H1',
+          tradingStyle: TRADING_STYLES.includes(data.tradingStyle)
+            ? (data.tradingStyle as TradingStyle)
+            : undefined,
           direction: (data.direction as SignalDirection) || 'WAIT',
           entryPrice: Number(data.entryPrice || 0),
           closePrice: Number(data.closePrice || 0),

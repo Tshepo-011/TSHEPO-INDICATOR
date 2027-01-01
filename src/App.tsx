@@ -274,9 +274,16 @@ export default function App() {
           return;
         }
         const result = data as TradeAnalysisResult;
-        setAnalysis(result);
+        const resolvedStyle: TradingStyle = result.tradingStyle
+          ? (result.tradingStyle as TradingStyle)
+          : effectiveStyle;
+        const resultWithStyle: TradeAnalysisResult = {
+          ...result,
+          tradingStyle: resolvedStyle,
+        };
+        setAnalysis(resultWithStyle);
         if (user) {
-          saveSignalToHistory(user.uid, result)
+          saveSignalToHistory(user.uid, resultWithStyle)
             .then((saved) => setSignals((prev) => [saved, ...prev]))
             .catch((err) => console.error('Auto-log scan history error:', err));
         } else {
@@ -284,23 +291,24 @@ export default function App() {
           const localSaved: SavedSignal = {
             id: `local_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
             ownerId: 'local',
-            pair: result.pair,
-            timeframe: result.timeframe,
-            direction: result.decision,
-            entryPrice: result.entryPrice,
+            pair: resultWithStyle.pair,
+            timeframe: resultWithStyle.timeframe,
+            tradingStyle: resolvedStyle,
+            direction: resultWithStyle.decision,
+            entryPrice: resultWithStyle.entryPrice,
             closePrice: 0,
             profitLoss: 0,
-            stopLoss: result.stopLoss,
-            tp1: result.tp1,
-            tp2: result.tp2,
-            tp3: result.tp3,
-            riskRewardRatio: result.riskRewardRatio,
-            confidenceScore: result.confidenceScore,
-            higherTimeframeTrend: result.higherTimeframeTrend,
-            invalidationLevel: result.invalidationLevel,
-            summary: result.reasons.join(' | ') || result.marketStructure || 'Analysis logged',
-            status: result.decision === 'WAIT' ? 'WAIT_LOG' : 'ACTIVE',
-            marketPriceAtSignal: result.currentPrice ?? result.entryPrice,
+            stopLoss: resultWithStyle.stopLoss,
+            tp1: resultWithStyle.tp1,
+            tp2: resultWithStyle.tp2,
+            tp3: resultWithStyle.tp3,
+            riskRewardRatio: resultWithStyle.riskRewardRatio,
+            confidenceScore: resultWithStyle.confidenceScore,
+            higherTimeframeTrend: resultWithStyle.higherTimeframeTrend,
+            invalidationLevel: resultWithStyle.invalidationLevel,
+            summary: resultWithStyle.reasons.join(' | ') || resultWithStyle.marketStructure || 'Analysis logged',
+            status: resultWithStyle.decision === 'WAIT' ? 'WAIT_LOG' : 'ACTIVE',
+            marketPriceAtSignal: resultWithStyle.currentPrice ?? resultWithStyle.entryPrice,
             createdAt: now,
             updatedAt: now,
           };

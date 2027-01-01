@@ -26,6 +26,11 @@
           "description": "Chart timeframe used for analysis.",
           "enum": ["M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1"]
         },
+        "tradingStyle": {
+          "type": "string",
+          "description": "Trading style profile used when generating this signal.",
+          "enum": ["SCALPING", "DAY TRADING", "SWING", "POSITION", "NEWS TRADING"]
+        },
         "direction": {
           "type": "string",
           "description": "Trade signal direction.",

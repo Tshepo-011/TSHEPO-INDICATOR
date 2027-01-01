@@ -248,7 +248,7 @@ export function HistoryView({
   const handleCopySignal = async (sig: SavedSignal) => {
     const dec = INSTRUMENT_MAP[sig.pair]?.decimals ?? 4;
     const text = [
-      `${sig.pair} ${sig.direction} (${sig.timeframe})`,
+      `${sig.pair} ${sig.direction} (${sig.timeframe}${sig.tradingStyle ? ` · ${sig.tradingStyle}` : ''})`,
       `Conviction: ${sig.confidenceScore}%`,
       `Entry: ${sig.direction === 'WAIT' ? 'WAIT' : formatPrice(sig.entryPrice, dec)}`,
       `TP1: ${sig.tp1 > 0 ? formatPrice(sig.tp1, dec) : '—'}`,
@@ -601,6 +601,19 @@ export function HistoryView({
                               <Clock className="w-2.5 h-2.5" />
                               {sig.timeframe}
                             </span>
+
+                            {sig.tradingStyle && (
+                              <span
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border uppercase tracking-wider"
+                                style={{
+                                  borderColor: 'rgba(0, 255, 85, 0.35)',
+                                  backgroundColor: 'rgba(0, 255, 85, 0.06)',
+                                  color: 'var(--accent)',
+                                }}
+                              >
+                                {sig.tradingStyle}
+                              </span>
+                            )}
 
                             <span className="text-[11px] font-medium" style={{ color: 'var(--text-muted)' }}>
                               {sig.confidenceScore}% AI Conviction
